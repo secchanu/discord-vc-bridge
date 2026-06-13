@@ -1,130 +1,101 @@
-import { Client, GatewayIntentBits, Interaction, ActivityType } from 'discord.js';
-import { loadConfig } from './utils/config';
-import { BotManager } from './utils/botManager';
-import { ConnectionManager } from './utils/connectionManager';
-import { ErrorHandler } from './utils/errorHandler';
-import { BridgeConnection, BotInstance } from './types';
-import { i18n, Language } from './utils/i18n';
-import { logger } from './utils/logger';
-import { registerSlashCommands, SlashCommand, SlashCommandContext } from './slashCommands';
-import { panelCommand } from './slashCommands/panel';
+import {
+  ActivityType,
+  Client,
+  GatewayIntentBits,
+  Interaction,
+  MessageFlags,
+  REST,
+  Routes,
+} from 'discord.js';
+import { loadConfig } from './config';
+import { BotPool, ManagedBot } from './bots/BotPool';
+import { BridgeManager } from './bridge/BridgeManager';
+import { i18n } from './i18n';
+import { logger, errorMessage } from './logger';
+import { executePanelCommand, getPanelCommandData, PanelContext } from './ui/panel';
+import { replyError } from './ui/respond';
 
-const config = loadConfig();
-const subBotTokens = config.botTokens.slice(1);
-const botManager = new BotManager(subBotTokens);
-const connections = new Map<string, BridgeConnection>();
-const slashCommands = new Map<string, SlashCommand>();
-let mainBotInstance: BotInstance | null = null;
-let connectionManager: ConnectionManager;
+async function main(): Promise<void> {
+  const config = loadConfig();
+  i18n.setLanguage(config.language);
 
-const mainClient = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
-});
+  const pool = new BotPool(config.subTokens);
+  await pool.initialize();
 
-mainClient.once('ready', async () => {
-  logger.info('Main bot logged in', { tag: mainClient.user?.tag });
+  const mainClient = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+  });
 
-  mainBotInstance = {
-    id: 'main',
-    client: mainClient,
-    token: config.botTokens[0],
-    isConnected: false,
-  };
+  let panelContext: PanelContext | null = null;
 
-  connectionManager = new ConnectionManager(botManager, mainBotInstance);
+  mainClient.once('ready', async () => {
+    const user = mainClient.user;
+    if (!user) {
+      logger.error('Main client ready without a user');
+      process.exit(1);
+    }
+    logger.info('Main bot logged in', { tag: user.tag });
+    user.setActivity('VC Bridge', { type: ActivityType.Listening });
 
-  mainClient.user?.setActivity('VC Bridge', { type: ActivityType.Listening });
-  i18n.setLanguage(config.language as Language);
+    const mainBot: ManagedBot = { id: 'main', client: mainClient, token: config.mainToken };
+    panelContext = { bridgeManager: new BridgeManager(mainBot, pool, config), config };
 
-  if (mainClient.user) {
     try {
-      const commandList = Array.from(slashCommands.values());
-      await registerSlashCommands(
-        commandList,
-        mainClient.user.id,
-        config.guildId,
-        config.botTokens[0]
-      );
-      logger.info('Slash commands registered successfully');
+      const rest = new REST({ version: '10' }).setToken(config.mainToken);
+      const body = [getPanelCommandData().toJSON()];
+      if (config.guildId) {
+        await rest.put(Routes.applicationGuildCommands(user.id, config.guildId), { body });
+      } else {
+        await rest.put(Routes.applicationCommands(user.id), { body });
+      }
+      logger.info('Slash commands registered');
     } catch (error) {
-      logger.error('Failed to register slash commands', {
-        error: error instanceof Error ? error.message : String(error),
+      logger.error('Failed to register slash commands', { error: errorMessage(error) });
+    }
+  });
+
+  mainClient.on('interactionCreate', async (interaction: Interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+    if (interaction.commandName !== 'panel') return;
+
+    if (!panelContext) {
+      await interaction.reply({
+        content: i18n.t('errors.notReady'),
+        flags: MessageFlags.Ephemeral,
       });
+      return;
     }
-  } else {
-    logger.error('Main client user not available for command registration');
-  }
-});
 
-mainClient.on('interactionCreate', async (interaction: Interaction) => {
-  if (!interaction.isChatInputCommand()) return;
+    try {
+      await executePanelCommand(interaction, panelContext);
+    } catch (error) {
+      await replyError(interaction, error);
+    }
+  });
 
-  const command = slashCommands.get(interaction.commandName);
-  if (!command) {
-    logger.debug('Unknown command received', {
-      commandName: interaction.commandName,
-      userId: interaction.user.id,
-    });
-    return;
-  }
+  await mainClient.login(config.mainToken);
 
-  const context: SlashCommandContext = {
-    botManager,
-    connections,
-    config,
-    mainBot: mainBotInstance!,
-    connectionManager,
+  const shutdown = async (signal: string): Promise<void> => {
+    logger.info('Shutting down', { signal });
+    panelContext?.bridgeManager.destroyAll();
+    await pool.destroyAll();
+    await mainClient.destroy();
+    process.exit(0);
   };
-
-  try {
-    await command.execute(interaction, context);
-  } catch (error) {
-    logger.error('Command execution failed', {
-      commandName: interaction.commandName,
-      userId: interaction.user.id,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    await ErrorHandler.handleInteractionError(interaction, error);
-  }
-});
-
-async function start() {
-  try {
-    const commands: SlashCommand[] = [panelCommand];
-
-    commands.forEach((cmd) => {
-      slashCommands.set(cmd.data.name, cmd);
-    });
-
-    await botManager.initialize();
-
-    if (config.botTokens.length === 0) {
-      throw new Error('No bot tokens provided');
-    }
-
-    await mainClient.login(config.botTokens[0]);
-  } catch (error) {
-    logger.error('Application startup failed', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    process.exit(1);
-  }
+  process.once('SIGINT', () => void shutdown('SIGINT'));
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
-process.on('SIGINT', async () => {
-  logger.info('Shutting down application');
-  await botManager.destroyAll();
-  await mainClient.destroy();
-  process.exit(0);
-});
-
-process.on('unhandledRejection', (reason, promise) => {
-  logger.error('Unhandled Rejection at Promise', { reason, promise });
+process.on('unhandledRejection', (reason) => {
+  logger.error('Unhandled promise rejection', { reason: errorMessage(reason) });
 });
 
 process.on('uncaughtException', (error) => {
-  logger.error('Uncaught Exception', { error: error.message, stack: error.stack });
+  logger.error('Uncaught exception', { error: error.message, stack: error.stack });
   process.exit(1);
 });
 
-void start();
+main().catch((error: unknown) => {
+  logger.error('Application startup failed', { error: errorMessage(error) });
+  process.exit(1);
+});

@@ -6,11 +6,6 @@ export enum LogLevel {
 }
 
 export interface LogContext {
-  userId?: string;
-  guildId?: string;
-  channelId?: string;
-  botId?: string;
-  command?: string;
   [key: string]: unknown;
 }
 
@@ -19,7 +14,7 @@ export class Logger {
   private currentLevel: LogLevel;
 
   private constructor() {
-    this.currentLevel = this.parseLogLevel(process.env.LOG_LEVEL || 'INFO');
+    this.currentLevel = Logger.parseLogLevel(process.env.LOG_LEVEL || 'INFO');
   }
 
   static getInstance(): Logger {
@@ -29,7 +24,7 @@ export class Logger {
     return Logger.instance;
   }
 
-  private parseLogLevel(level: string): LogLevel {
+  private static parseLogLevel(level: string): LogLevel {
     switch (level.toUpperCase()) {
       case 'ERROR':
         return LogLevel.ERROR;
@@ -81,68 +76,10 @@ export class Logger {
       console.debug(this.formatMessage('DEBUG', message, context));
     }
   }
-
-  // Connection-specific logging
-  connectionStart(userId: string, guildId: string, channelIds: string[]): void {
-    this.info('Connection started', {
-      userId,
-      guildId,
-      sourceChannels: channelIds,
-      action: 'connection_start',
-    });
-  }
-
-  connectionEnd(userId: string, guildId: string): void {
-    this.info('Connection ended', {
-      userId,
-      guildId,
-      action: 'connection_end',
-    });
-  }
-
-  botConnected(botId: string, channelId: string, channelName: string): void {
-    this.info('Bot connected to voice channel', {
-      botId,
-      channelId,
-      channelName,
-      action: 'bot_connected',
-    });
-  }
-
-  botDisconnected(botId: string, channelId: string): void {
-    this.info('Bot disconnected from voice channel', {
-      botId,
-      channelId,
-      action: 'bot_disconnected',
-    });
-  }
-
-  audioToggle(userId: string, channelId: string, enabled: boolean): void {
-    this.info('Audio toggle', {
-      userId,
-      channelId,
-      enabled,
-      action: 'audio_toggle',
-    });
-  }
-
-  muteStateUpdate(botId: string, state: string, reason: string): void {
-    this.debug('Mute state updated', {
-      botId,
-      state,
-      reason,
-      action: 'mute_update',
-    });
-  }
-
-  voiceConnectionError(botId: string, error: string, context?: Record<string, unknown>): void {
-    this.error('Voice connection error', {
-      botId,
-      error,
-      action: 'voice_error',
-      ...context,
-    });
-  }
 }
 
 export const logger = Logger.getInstance();
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
