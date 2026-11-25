@@ -1,130 +1,113 @@
-import { Client, GatewayIntentBits, Interaction, ActivityType } from 'discord.js';
-import { loadConfig } from './utils/config';
-import { BotManager } from './utils/botManager';
-import { ConnectionManager } from './utils/connectionManager';
-import { ErrorHandler } from './utils/errorHandler';
-import { BridgeConnection, BotInstance } from './types';
-import { i18n, Language } from './utils/i18n';
-import { logger } from './utils/logger';
-import { registerSlashCommands, SlashCommand, SlashCommandContext } from './slashCommands';
-import { panelCommand } from './slashCommands/panel';
+import { generateDependencyReport } from '@discordjs/voice';
+import { Events, Routes } from 'discord.js';
+import { loginBot, type Bot } from './bots/Bot.js';
+import { BotPool } from './bots/BotPool.js';
+import { BridgeManager } from './bridge/BridgeManager.js';
+import { joinVoice } from './bridge/voice.js';
+import { parseConfig } from './config.js';
+import { ConfigurationError } from './errors.js';
+import { errorMessage, logger } from './logger.js';
+import { buildCommand, Panel } from './ui/panel.js';
 
-const config = loadConfig();
-const subBotTokens = config.botTokens.slice(1);
-const botManager = new BotManager(subBotTokens);
-const connections = new Map<string, BridgeConnection>();
-const slashCommands = new Map<string, SlashCommand>();
-let mainBotInstance: BotInstance | null = null;
-let connectionManager: ConnectionManager;
+async function main(): Promise<void> {
+  loadEnvFile();
+  const config = parseConfig(process.env);
+  logger.setLevel(config.logLevel);
+  logger.debug('Voice dependencies', { report: generateDependencyReport() });
 
-const mainClient = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
-});
+  const [mainBot, subBots] = await Promise.all([
+    loginBot('main', config.mainToken),
+    loginSubBots(config.subTokens),
+  ]);
+  const pool = new BotPool(subBots);
+  reportGuildCoverage(mainBot, pool);
+  await registerCommand(mainBot);
 
-mainClient.once('ready', async () => {
-  logger.info('Main bot logged in', { tag: mainClient.user?.tag });
+  const manager = new BridgeManager({
+    main: mainBot,
+    pool,
+    voiceConnectionTimeout: config.voiceConnectionTimeout,
+    join: joinVoice,
+  });
+  const panel = new Panel(manager);
+  mainBot.client.on(Events.InteractionCreate, (interaction) => {
+    panel.handle(interaction).catch((error: unknown) => {
+      logger.error('Interaction handling failed', { error: errorMessage(error) });
+    });
+  });
+  logger.info('VC Bridge is ready', { subBots: subBots.length });
 
-  mainBotInstance = {
-    id: 'main',
-    client: mainClient,
-    token: config.botTokens[0],
-    isConnected: false,
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info('Shutting down', { signal });
+    manager.closeAll();
+    await panel.redrawAll();
+    await Promise.allSettled([mainBot, ...subBots].map((bot) => bot.client.destroy()));
+    process.exit(0);
   };
+  process.once('SIGINT', () => void shutdown('SIGINT'));
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+}
 
-  connectionManager = new ConnectionManager(botManager, mainBotInstance);
-
-  mainClient.user?.setActivity('VC Bridge', { type: ActivityType.Listening });
-  i18n.setLanguage(config.language as Language);
-
-  if (mainClient.user) {
-    try {
-      const commandList = Array.from(slashCommands.values());
-      await registerSlashCommands(
-        commandList,
-        mainClient.user.id,
-        config.guildId,
-        config.botTokens[0]
-      );
-      logger.info('Slash commands registered successfully');
-    } catch (error) {
-      logger.error('Failed to register slash commands', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  } else {
-    logger.error('Main client user not available for command registration');
-  }
-});
-
-mainClient.on('interactionCreate', async (interaction: Interaction) => {
-  if (!interaction.isChatInputCommand()) return;
-
-  const command = slashCommands.get(interaction.commandName);
-  if (!command) {
-    logger.debug('Unknown command received', {
-      commandName: interaction.commandName,
-      userId: interaction.user.id,
-    });
-    return;
-  }
-
-  const context: SlashCommandContext = {
-    botManager,
-    connections,
-    config,
-    mainBot: mainBotInstance!,
-    connectionManager,
-  };
-
+/** Loads `.env` into process.env when present; variables already set take precedence. */
+function loadEnvFile(): void {
   try {
-    await command.execute(interaction, context);
+    process.loadEnvFile();
   } catch (error) {
-    logger.error('Command execution failed', {
-      commandName: interaction.commandName,
-      userId: interaction.user.id,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    await ErrorHandler.handleInteractionError(interaction, error);
-  }
-});
-
-async function start() {
-  try {
-    const commands: SlashCommand[] = [panelCommand];
-
-    commands.forEach((cmd) => {
-      slashCommands.set(cmd.data.name, cmd);
-    });
-
-    await botManager.initialize();
-
-    if (config.botTokens.length === 0) {
-      throw new Error('No bot tokens provided');
-    }
-
-    await mainClient.login(config.botTokens[0]);
-  } catch (error) {
-    logger.error('Application startup failed', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    process.exit(1);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 }
 
-process.on('SIGINT', async () => {
-  logger.info('Shutting down application');
-  await botManager.destroyAll();
-  await mainClient.destroy();
-  process.exit(0);
-});
+/** Logs in every sub bot, carrying on without the ones that fail. */
+async function loginSubBots(tokens: readonly string[]): Promise<Bot[]> {
+  const results = await Promise.allSettled(
+    tokens.map((token, index) => loginBot(`sub-${index + 1}`, token))
+  );
+  const bots: Bot[] = [];
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') bots.push(result.value);
+    else {
+      logger.error('Sub bot is unavailable', {
+        bot: `sub-${index + 1}`,
+        error: errorMessage(result.reason),
+      });
+    }
+  });
+  if (bots.length === 0) throw new Error('No sub bot could log in');
+  return bots;
+}
 
-process.on('unhandledRejection', (reason, promise) => {
-  logger.error('Unhandled Rejection at Promise', { reason, promise });
+/** Warns about guilds where the main bot cannot do anything for lack of sub bots. */
+function reportGuildCoverage(mainBot: Bot, pool: BotPool): void {
+  for (const guild of mainBot.client.guilds.cache.values()) {
+    const subBots = pool.all.filter((bot) => bot.client.guilds.cache.has(guild.id)).length;
+    if (subBots === 0) {
+      logger.warn('No sub bot is a member of this guild', { guildId: guild.id, name: guild.name });
+    } else {
+      logger.info('Guild ready', { guildId: guild.id, name: guild.name, subBots });
+    }
+  }
+}
+
+async function registerCommand(mainBot: Bot): Promise<void> {
+  const { client } = mainBot;
+  await client.rest.put(Routes.applicationCommands(client.user.id), { body: [buildCommand()] });
+  logger.info('Slash command registered');
+}
+
+process.on('unhandledRejection', (reason) => {
+  logger.error('Unhandled promise rejection', { reason: errorMessage(reason) });
 });
 
 process.on('uncaughtException', (error) => {
-  logger.error('Uncaught Exception', { error: error.message, stack: error.stack });
+  logger.error('Uncaught exception', { error: error.message, stack: error.stack });
   process.exit(1);
 });
 
-void start();
+main().catch((error: unknown) => {
+  if (error instanceof ConfigurationError) logger.error(error.message);
+  else logger.error('Startup failed', { error: errorMessage(error) });
+  process.exit(1);
+});

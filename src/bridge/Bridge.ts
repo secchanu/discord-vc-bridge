@@ -1,0 +1,343 @@
+import { EventEmitter } from 'node:events';
+import opus from '@discordjs/opus';
+import { AudioPlayerStatus, VoiceConnectionStatus, type VoiceConnection } from '@discordjs/voice';
+import {
+  ChannelType,
+  type VoiceBasedChannel,
+  type VoiceChannel,
+  type VoiceState,
+} from 'discord.js';
+import { CHANNELS, SAMPLE_RATE } from '../audio/constants.js';
+import { Mixer } from '../audio/Mixer.js';
+import { SourceReceiver } from '../audio/SourceReceiver.js';
+import type { Bot } from '../bots/Bot.js';
+import type { BotPool } from '../bots/BotPool.js';
+import { UserError } from '../errors.js';
+import { errorMessage, logger } from '../logger.js';
+import type { joinVoice } from './voice.js';
+
+const { OpusEncoder } = opus;
+
+/** How long the output channel may stay without listeners before the bridge closes itself. */
+export const EMPTY_TIMEOUT = 30_000;
+
+export const ENDED = 'ブリッジは終了しています。';
+export const BUSY = '他の操作を処理中です。少し待ってからお試しください。';
+
+export type EndReason =
+  | 'requested'
+  | 'setup-failed'
+  | 'empty'
+  | 'output-lost'
+  | 'sources-lost'
+  | 'player-stopped'
+  | 'shutdown';
+
+export interface BridgeDeps {
+  main: Bot;
+  pool: BotPool;
+  voiceConnectionTimeout: number;
+  join: typeof joinVoice;
+}
+
+export interface OpenRequest {
+  ownerId: string;
+  outputChannel: VoiceChannel;
+  sourceChannelIds: readonly string[];
+}
+
+export interface SourceState {
+  channelId: string;
+  enabled: boolean;
+}
+
+interface Source {
+  readonly channelId: string;
+  readonly bot: Bot;
+  readonly connection: VoiceConnection;
+  readonly receiver: SourceReceiver;
+  enabled: boolean;
+}
+
+/**
+ * Plays the mixed audio of one or more source channels into an output channel.
+ *
+ * The main bot speaks in the output channel and one sub bot listens in each source
+ * channel. Emits 'lose' when a source drops out on its own, and 'end' exactly once, after
+ * every connection has been closed and every sub bot has gone back to the pool.
+ */
+export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }> {
+  readonly guildId: string;
+  readonly outputChannelId: string;
+  readonly ownerId: string;
+
+  private readonly deps: BridgeDeps;
+  private readonly mixer: Mixer;
+  private readonly sources = new Map<string, Source>();
+  private output: VoiceConnection | undefined;
+  private emptyTimer: NodeJS.Timeout | undefined;
+  private updating = false;
+  private ended = false;
+
+  private constructor(deps: BridgeDeps, request: OpenRequest) {
+    super();
+    this.deps = deps;
+    this.guildId = request.outputChannel.guildId;
+    this.outputChannelId = request.outputChannel.id;
+    this.ownerId = request.ownerId;
+
+    const encoder = new OpusEncoder(SAMPLE_RATE, CHANNELS);
+    encoder.setBitrate(request.outputChannel.bitrate);
+    this.mixer = new Mixer(encoder);
+    this.mixer.player.on('error', (error) => {
+      logger.error('Audio player error', { guildId: this.guildId, error: error.message });
+    });
+    this.mixer.player.on('stateChange', (_old, state) => {
+      if (state.status === AudioPlayerStatus.Idle) this.end('player-stopped');
+    });
+  }
+
+  /**
+   * Connects the output channel and every source that can be joined.
+   * Resolves with the sources that could not be joined; fails if none could.
+   */
+  static async open(
+    deps: BridgeDeps,
+    request: OpenRequest
+  ): Promise<{ bridge: Bridge; failed: string[] }> {
+    const bridge = new Bridge(deps, request);
+    try {
+      bridge.output = await deps.join(deps.main, {
+        guildId: bridge.guildId,
+        channelId: bridge.outputChannelId,
+        selfMute: false,
+        selfDeaf: true,
+        timeout: deps.voiceConnectionTimeout,
+        onLost: () => {
+          bridge.end('output-lost');
+        },
+      });
+      bridge.output.subscribe(bridge.mixer.player);
+
+      const failed = await bridge.connectSources(request.sourceChannelIds);
+      if (bridge.sources.size === 0) {
+        throw new UserError(joinFailedMessage(failed));
+      }
+      bridge.checkListeners();
+      logger.info('Bridge opened', {
+        guildId: bridge.guildId,
+        outputChannelId: bridge.outputChannelId,
+        sourceChannelIds: [...bridge.sources.keys()],
+        ownerId: bridge.ownerId,
+      });
+      return { bridge, failed };
+    } catch (error) {
+      bridge.end('setup-failed');
+      throw error;
+    }
+  }
+
+  get isEnded(): boolean {
+    return this.ended;
+  }
+
+  /** True while setSources is connecting the newly selected channels. */
+  get isUpdating(): boolean {
+    return this.updating;
+  }
+
+  get sourceStates(): SourceState[] {
+    return [...this.sources.values()].map(({ channelId, enabled }) => ({ channelId, enabled }));
+  }
+
+  /**
+   * Replaces the set of source channels. The channels get the sub bots in pool order, in the
+   * given order, as when opening; a channel that stays selected keeps its connection unless
+   * its sub bot is out of that order. Resolves with the channels that could not be joined.
+   */
+  async setSources(channelIds: readonly string[]): Promise<string[]> {
+    if (this.ended) throw new UserError(ENDED);
+    if (this.updating) throw new UserError(BUSY);
+    this.updating = true;
+    try {
+      const { pool } = this.deps;
+      const held = new Set([...this.sources.values()].map((source) => source.bot));
+      const free = new Set(pool.available(this.guildId));
+      const usable = pool.all.filter((bot) => held.has(bot) || free.has(bot));
+      const placed = new Map(channelIds.map((channelId, index) => [channelId, usable[index]]));
+      for (const source of [...this.sources.values()]) {
+        if (placed.get(source.channelId) !== source.bot) this.removeSource(source);
+      }
+      const failed = await this.connectSources(channelIds.filter((id) => !this.sources.has(id)));
+      if (this.sources.size === 0) this.end('sources-lost');
+      return failed;
+    } finally {
+      this.updating = false;
+    }
+  }
+
+  /**
+   * Turns a source on or off. Its audio stops at once, and the sub bot deafens itself
+   * so that Discord stops sending it audio and the people in that channel can see it is
+   * not listening.
+   */
+  toggleSource(channelId: string): void {
+    const source = this.sources.get(channelId);
+    if (!source || this.ended) return;
+    source.enabled = !source.enabled;
+    source.receiver.setEnabled(source.enabled);
+    const sent = source.connection.rejoin({
+      channelId,
+      selfMute: true,
+      selfDeaf: !source.enabled,
+    });
+    if (!sent) logger.warn('Could not update self-deafen', { channelId, enabled: source.enabled });
+    logger.info('Source toggled', { guildId: this.guildId, channelId, enabled: source.enabled });
+  }
+
+  /** Reacts to voice state changes in this bridge's guild, as seen by the main bot. */
+  handleVoiceStateUpdate(oldState: VoiceState, newState: VoiceState): void {
+    if (this.ended) return;
+    const userId = newState.id;
+
+    if (userId === this.deps.main.client.user.id) {
+      // Kicked or moved by someone else.
+      if (newState.channelId !== this.outputChannelId) this.end('output-lost');
+      return;
+    }
+
+    for (const source of this.sources.values()) {
+      if (source.bot.client.user.id !== userId) continue;
+      if (newState.channelId !== source.channelId) this.loseSource(source);
+      return;
+    }
+
+    if (
+      oldState.channelId === this.outputChannelId ||
+      newState.channelId === this.outputChannelId
+    ) {
+      this.checkListeners();
+    }
+  }
+
+  end(reason: EndReason): void {
+    if (this.ended) return;
+    this.ended = true;
+    clearTimeout(this.emptyTimer);
+
+    for (const source of [...this.sources.values()]) this.removeSource(source);
+    this.mixer.destroy();
+    if (this.output && this.output.state.status !== VoiceConnectionStatus.Destroyed) {
+      this.output.destroy();
+    }
+
+    logger.info('Bridge ended', { guildId: this.guildId, reason });
+    this.emit('end', reason);
+  }
+
+  /**
+   * Each join takes its sub bot before its first await, so the sub bots are lent in pool
+   * order to the channels in the given order.
+   */
+  private async connectSources(channelIds: readonly string[]): Promise<string[]> {
+    const results = await Promise.all(
+      channelIds.map(async (channelId) =>
+        (await this.connectSource(channelId)) ? null : channelId
+      )
+    );
+    return results.filter((channelId) => channelId !== null);
+  }
+
+  private async connectSource(channelId: string): Promise<boolean> {
+    const { pool, voiceConnectionTimeout, join } = this.deps;
+    const bot = pool.acquire(this.guildId, (candidate) => canJoin(candidate, channelId));
+    if (!bot) {
+      logger.warn('No sub bot can join the channel', { guildId: this.guildId, channelId });
+      return false;
+    }
+
+    let source: Source | undefined;
+    try {
+      const connection = await join(bot, {
+        guildId: this.guildId,
+        channelId,
+        selfMute: true,
+        selfDeaf: false,
+        timeout: voiceConnectionTimeout,
+        onLost: () => {
+          if (source) this.loseSource(source);
+        },
+      });
+      if (this.ended) {
+        connection.destroy();
+        pool.release(this.guildId, bot);
+        return false;
+      }
+
+      const receiver = new SourceReceiver(connection.receiver, {
+        createDecoder: () => new OpusEncoder(SAMPLE_RATE, CHANNELS),
+        onAudio: () => {
+          this.mixer.wake();
+        },
+      });
+      source = { channelId, bot, connection, receiver, enabled: true };
+      this.sources.set(channelId, source);
+      this.mixer.add(receiver);
+      logger.info('Source connected', { bot: bot.label, guildId: this.guildId, channelId });
+      return true;
+    } catch (error) {
+      pool.release(this.guildId, bot);
+      logger.warn('Source connection failed', {
+        bot: bot.label,
+        channelId,
+        error: errorMessage(error),
+      });
+      return false;
+    }
+  }
+
+  private loseSource(source: Source): void {
+    if (this.sources.get(source.channelId) !== source) return;
+    logger.warn('Source lost', { bot: source.bot.label, channelId: source.channelId });
+    this.removeSource(source);
+    // While the sources are being replaced, setSources decides once the new ones are joined.
+    if (this.sources.size === 0 && !this.updating) this.end('sources-lost');
+    else this.emit('lose');
+  }
+
+  private removeSource(source: Source): void {
+    if (this.sources.get(source.channelId) !== source) return;
+    this.sources.delete(source.channelId);
+    this.mixer.remove(source.receiver);
+    source.receiver.destroy();
+    if (source.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+      source.connection.destroy();
+    }
+    this.deps.pool.release(this.guildId, source.bot);
+  }
+
+  /** Closes the bridge once nobody but bots is left in the output channel for a while. */
+  private checkListeners(): void {
+    const channel = this.deps.main.client.channels.cache.get(this.outputChannelId) as
+      VoiceBasedChannel | undefined;
+    const listeners = channel?.members.filter((member) => !member.user.bot).size ?? 0;
+    if (listeners > 0) {
+      clearTimeout(this.emptyTimer);
+      this.emptyTimer = undefined;
+    } else {
+      this.emptyTimer ??= setTimeout(() => {
+        this.end('empty');
+      }, EMPTY_TIMEOUT);
+    }
+  }
+}
+
+/** Checks from the bot's own view that it may join (and fits into) the channel. */
+function canJoin(bot: Bot, channelId: string): boolean {
+  const channel = bot.client.channels.cache.get(channelId);
+  return channel?.type === ChannelType.GuildVoice && channel.joinable;
+}
+
+export function joinFailedMessage(channelIds: readonly string[]): string {
+  return `次のVCには接続できませんでした: ${channelIds.map((id) => `<#${id}>`).join(', ')}`;
+}
