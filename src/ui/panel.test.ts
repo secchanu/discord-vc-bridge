@@ -8,12 +8,11 @@ import {
   type GuildMember,
   type Interaction,
 } from 'discord.js';
-import type { Bridge } from '../bridge/Bridge.js';
 import { BridgeManager } from '../bridge/BridgeManager.js';
 import { MAX_SUB_BOTS } from '../config.js';
 import { UserError } from '../errors.js';
 import { fakeBridgeDeps, GUILD, OUTPUT } from '../testing/bridge.js';
-import { COMMAND_NAME, filterSources, Panel, requireControl } from './panel.js';
+import { COMMAND_NAME, filterSources, Panel } from './panel.js';
 
 const member = {} as unknown as GuildMember;
 
@@ -104,6 +103,7 @@ interface View {
 
 interface ComponentJSON {
   custom_id?: string;
+  disabled?: boolean;
   content?: string;
   components?: ComponentJSON[];
   accessory?: ComponentJSON;
@@ -182,26 +182,36 @@ interface Reply {
 }
 
 /**
- * A panel whose /vc-bridge replies land in a text channel where the bot may post. The member
- * 'listener' is in the output channel, 'outsider' is in another voice channel, and 'absent'
- * is in none.
+ * A panel whose /vc-bridge replies land in a text channel where the bot has every permission.
+ * The member 'listener' is in the output channel, 'outsider' is in another voice channel, and
+ * 'absent' is in none. Everyone may join the voice channels 'a' and 'b', and nobody 'locked'.
  */
 function panelSetup(subBots?: number) {
   const fakes = fakeBridgeDeps({ subBots });
   const manager = new BridgeManager(fakes.deps);
   const panel = new Panel(manager);
   const messages: FakeMessage[] = [];
+  const voiceChannel = (rawPosition: number, joinable: boolean) => ({
+    type: ChannelType.GuildVoice,
+    parent: null,
+    rawPosition,
+    joinable,
+    permissionsFor: () => ({ has: () => joinable }),
+  });
+  const output = Object.assign(fakes.outputChannel(), voiceChannel(9, true));
   const guild = {
     id: GUILD,
+    members: { me: {} },
     channels: {
       cache: new Map([
-        ['a', { type: ChannelType.GuildVoice, parent: null, rawPosition: 0 }],
-        ['b', { type: ChannelType.GuildVoice, parent: null, rawPosition: 1 }],
+        ['a', voiceChannel(0, true)],
+        ['b', voiceChannel(1, true)],
+        ['locked', voiceChannel(2, false)],
       ]),
     },
     voiceStates: {
       cache: new Map([
-        ['listener', { channelId: OUTPUT }],
+        ['listener', { channelId: OUTPUT, channel: output }],
         ['outsider', { channelId: 'elsewhere' }],
       ]),
     },
@@ -232,13 +242,22 @@ function panelSetup(subBots?: number) {
     return replies;
   };
 
-  /** Presses a button on the message, resolving with what only the presser was told. */
-  const press = async (message: FakeMessage, customId: string, userId: string) => {
+  /**
+   * Presses a button on the message, or picks `values` in its channel menu, resolving with
+   * what only the presser was told.
+   */
+  const press = async (
+    message: FakeMessage,
+    customId: string,
+    userId: string,
+    values?: string[]
+  ) => {
     const replies: Reply[] = [];
     await panel.handle({
       isChatInputCommand: () => false,
       isMessageComponent: () => true,
-      isChannelSelectMenu: () => false,
+      isChannelSelectMenu: () => values !== undefined,
+      values,
       inCachedGuild: () => true,
       customId,
       guild,
@@ -260,7 +279,7 @@ function panelSetup(subBots?: number) {
   };
 
   const open = (sourceChannelIds = ['a', 'b']) =>
-    manager.open({ ownerId: 'listener', outputChannel: fakes.outputChannel(), sourceChannelIds });
+    manager.open({ outputChannel: fakes.outputChannel(), sourceChannelIds });
   return { panel, manager, messages, post, runCommand, press, open, onLost: fakes.onLost };
 }
 
@@ -306,6 +325,47 @@ describe('Panel', () => {
     }
   });
 
+  test('パネルで聴きたいVCを選ぶと、選んだ人のいるVCへの中継を始める', async () => {
+    const { manager, messages, runCommand, press } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+
+    await press(message, 'vcb:open', 'listener', ['a', 'b']);
+    const bridge = manager.get(GUILD);
+    try {
+      assert.equal(bridge?.outputChannelId, OUTPUT);
+      assert.deepEqual(
+        bridge.sourceStates.map((source) => source.channelId),
+        ['a', 'b']
+      );
+    } finally {
+      bridge?.end('requested');
+    }
+  });
+
+  test('選んだVCの一部を聴けなくても残りで中継を始め、聴けなかったVCを押した人にだけ伝える', async () => {
+    const { manager, messages, runCommand, press } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+
+    const replies = await press(message, 'vcb:open', 'listener', ['a', 'locked']);
+    const bridge = manager.get(GUILD);
+    try {
+      assert.deepEqual(
+        bridge?.sourceStates.map((source) => source.channelId),
+        ['a']
+      );
+      assert.equal(replies.length, 1);
+      const [reply] = replies;
+      assert.equal(reply?.flags, MessageFlags.Ephemeral);
+      assert.ok(reply.content.includes('<#locked>'));
+    } finally {
+      bridge?.end('requested');
+    }
+  });
+
   test('古いパネルを操作すると、今のパネルを押した人にだけ案内して、古いパネルを消す', async () => {
     const { messages, post, runCommand, press } = panelSetup();
     const old = post({ components: [] });
@@ -337,6 +397,38 @@ describe('Panel', () => {
     } finally {
       bridge.end('requested');
     }
+  });
+
+  test('聴くVCを全部外すと切断する', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    try {
+      const replies = await press(message, 'vcb:sources', 'listener', []);
+
+      assert.equal(bridge.isEnded, true);
+      assert.equal(replies.length, 0);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('終了したブリッジの表示が残ったパネルを操作すると、断らずにパネルを開く前の表示にする', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    bridge.end('requested');
+
+    const replies = await press(message, 'vcb:toggle:a', 'listener');
+
+    assert.equal(replies.length, 0);
+    const latest = message.views.at(-1);
+    assert.ok(latest);
+    assert.deepEqual(customIds(latest), ['vcb:open', 'vcb:help']);
   });
 
   test('パネルには、聴いているVCをサーバーでVCが並ぶ順に出す', async () => {
@@ -374,6 +466,29 @@ describe('Panel', () => {
         MAX_SUB_BOTS
       );
       assert.ok(flatten(latest).length <= 40);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('接続している間も、パネルは同じ形のままヘルプ以外を操作できなくする', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    try {
+      const from = message.views.length;
+      await press(message, 'vcb:sources', 'listener', ['a', 'b']);
+
+      const [connecting, settled] = message.views.slice(from);
+      assert.ok(connecting && settled);
+      assert.deepEqual(customIds(connecting), customIds(settled));
+      const disabled = flatten(connecting).filter((component) => component.disabled);
+      assert.deepEqual(
+        disabled.map((component) => component.custom_id),
+        customIds(connecting).filter((id) => id !== 'vcb:help')
+      );
     } finally {
       bridge.end('requested');
     }
@@ -457,22 +572,4 @@ describe('Panel', () => {
       }
     }
   );
-});
-
-describe('requireControl', () => {
-  test('操作できるのは、音声を流しているVCに参加している人だけ', () => {
-    const guild = {
-      voiceStates: {
-        cache: new Map([
-          ['inside', { channelId: 'output' }],
-          ['outside', { channelId: 'other' }],
-        ]),
-      },
-    } as unknown as Guild;
-    const bridge = { outputChannelId: 'output' } as unknown as Bridge;
-
-    assert.equal(requireControl(guild, bridge, 'inside'), bridge);
-    assert.throws(() => requireControl(guild, bridge, 'outside'), UserError);
-    assert.throws(() => requireControl(guild, undefined, 'inside'), UserError);
-  });
 });

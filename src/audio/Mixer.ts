@@ -7,7 +7,7 @@ import {
   type AudioPlayer,
 } from '@discordjs/voice';
 import { Readable } from 'node:stream';
-import { errorMessage, logger } from '../logger.js';
+import { logger, type LogContext } from '../logger.js';
 import { OPUS_SILENCE_FRAME } from './constants.js';
 import { Limiter } from './Limiter.js';
 
@@ -33,14 +33,17 @@ const HANGOVER_FRAMES = 10;
 export class Mixer {
   readonly player: AudioPlayer;
   private readonly encoder: OpusEncoderLike;
+  private readonly logContext: LogContext;
   private readonly sources = new Set<AudioSource>();
   private readonly limiter = new Limiter();
   private readonly stream: Readable;
   private silentFrames = 0;
   private failing = false;
 
-  constructor(encoder: OpusEncoderLike) {
+  /** `logContext` is added to the mixer's logs. */
+  constructor(encoder: OpusEncoderLike, logContext: LogContext = {}) {
     this.encoder = encoder;
+    this.logContext = logContext;
     this.player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
     this.stream = new Readable({
       objectMode: true,
@@ -81,7 +84,7 @@ export class Mixer {
       return packet;
     } catch (error) {
       // Logged once per run of failures, as this runs 50 times a second.
-      if (!this.failing) logger.error('Mixing failed', { error: errorMessage(error) });
+      if (!this.failing) logger.error('Could not mix audio', { ...this.logContext, error });
       this.failing = true;
       return OPUS_SILENCE_FRAME;
     }

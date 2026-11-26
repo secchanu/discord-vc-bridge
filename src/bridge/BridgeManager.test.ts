@@ -9,7 +9,6 @@ describe('BridgeManager', () => {
     const { deps, outputChannel } = fakeBridgeDeps();
     const manager = new BridgeManager(deps);
     const request = (id: string) => ({
-      ownerId: 'listener',
       outputChannel: outputChannel(GUILD, id),
       sourceChannelIds: ['a'],
     });
@@ -29,7 +28,6 @@ describe('BridgeManager', () => {
     const manager = new BridgeManager(deps);
     const open = (guildId: string) =>
       manager.open({
-        ownerId: 'listener',
         outputChannel: outputChannel(guildId),
         sourceChannelIds: ['a'],
       });
@@ -50,7 +48,6 @@ describe('BridgeManager', () => {
     const manager = new BridgeManager(deps);
     const open = () =>
       manager.open({
-        ownerId: 'listener',
         outputChannel: outputChannel(),
         sourceChannelIds: ['a'],
       });

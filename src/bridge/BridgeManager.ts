@@ -4,7 +4,7 @@ import { UserError } from '../errors.js';
 import { BUSY, Bridge, type BridgeDeps, type EndReason, type OpenRequest } from './Bridge.js';
 
 export function inUseMessage(outputChannelId: string): string {
-  return `このサーバーでは既に <#${outputChannelId}> で使用中です。`;
+  return `<#${outputChannelId}> で使用中です。`;
 }
 
 /**
@@ -53,7 +53,7 @@ export class BridgeManager extends EventEmitter<{
       const { bridge } = result;
       // Its connections may have dropped right after joining.
       if (bridge.isEnded) {
-        throw new UserError('接続できませんでした。少し待ってからお試しください。');
+        throw new UserError('接続できませんでした。少し待ってからやり直してください。');
       }
       this.bridges.set(guildId, bridge);
       bridge.on('lose', () => this.emit('lose', guildId));

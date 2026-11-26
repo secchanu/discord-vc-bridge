@@ -28,14 +28,13 @@ import {
 import {
   BUSY,
   EMPTY_TIMEOUT,
-  ENDED,
   joinFailedMessage,
   type Bridge,
   type EndReason,
 } from '../bridge/Bridge.js';
 import { inUseMessage, type BridgeManager } from '../bridge/BridgeManager.js';
 import { UserError } from '../errors.js';
-import { errorMessage, logger } from '../logger.js';
+import { logger } from '../logger.js';
 
 export const COMMAND_NAME = 'vc-bridge';
 
@@ -53,6 +52,9 @@ const REDRAW_TIMEOUT = 5_000;
 const COLOR_IDLE = 0x5865f2;
 const COLOR_ACTIVE = 0x57f287;
 
+const CONNECTING = '接続中…';
+const NOT_IN_VOICE = 'VCに参加してから使用してください。';
+
 /** Errors meaning the panel message can no longer be edited. */
 const GONE_CODES: ReadonlySet<unknown> = new Set([
   RESTJSONErrorCodes.UnknownMessage,
@@ -62,23 +64,29 @@ const GONE_CODES: ReadonlySet<unknown> = new Set([
 
 /** Endings that nobody asked for, shown on the panel so that everyone learns of them. */
 const END_NOTICES: Partial<Record<EndReason, string>> = {
-  empty: `音声を流していたVCが${EMPTY_TIMEOUT / 1000}秒間無人だったため、切断しました。`,
-  'output-lost': 'VC Bridge の接続が切れたため、ブリッジを終了しました。',
-  'sources-lost': '聴いていたVCとの接続がすべて切れたため、ブリッジを終了しました。',
-  'player-stopped': '音声の再生が停止したため、ブリッジを終了しました。',
-  shutdown: 'VC Bridge が停止したため、ブリッジを終了しました。',
+  empty: '使用されていないため、切断しました',
+  'output-lost': '音声を流していたVCとの接続が切れました',
+  'sources-lost': '聴いていたVCとの接続がすべて切れました',
+  'player-stopped': 'エラーが発生したため、切断しました',
+  shutdown: 'Botが停止しました',
 };
 
 const HELP_TEXT = [
-  'VC Bridge は、他のボイスチャンネル（VC）の音声を、今いるVCで聴けるようにします。',
+  'ほかのVCの音声を、今いるVCで聴けるBotです。',
   '',
-  '1. 音声を聴く側のVCに参加します',
-  '2. `/vc-bridge` で出したパネルで、聴きたいVCを選びます',
-  '3. VC名の横のボタンで、VCごとに音声のON/OFFを切り替えます',
-  `4. 聴き終わったら「切断」を押します（音声を流しているVCが${EMPTY_TIMEOUT / 1000}秒間無人になっても切断されます）`,
+  '**始め方**',
+  '1. VCに参加する',
+  '2. パネルで、聴きたいVCを選ぶ',
   '',
-  '聴いている間にパネルを操作できるのは、音声を流しているVCに参加している人だけです。',
-  '新しく選べるのは、自分が参加できるVCだけです。',
+  '**中継中の操作**',
+  '- 聴くVCを選び直す：聴くVCを足したり外したりする',
+  '- ON/OFF：VCごとに、聴くかどうかを切り替える',
+  '- 切断：中継を終える',
+  '',
+  '**補足**',
+  '- 中継中は、同じVCにいる人だけが操作できる',
+  '- 選べるのは、自分が参加できるVCだけ',
+  `- 全員がVCから抜けて${EMPTY_TIMEOUT / 1000}秒たつと、自動で切断する`,
 ].join('\n');
 
 type Row = ActionRowBuilder<MessageActionRowComponentBuilder>;
@@ -86,14 +94,12 @@ type Row = ActionRowBuilder<MessageActionRowComponentBuilder>;
 interface PanelView {
   components: ContainerBuilder[];
   flags: MessageFlags.IsComponentsV2;
-  /** The panel names people and channels without notifying anyone. */
-  allowedMentions: { parse: [] };
 }
 
 export function buildCommand(): RESTPostAPIChatInputApplicationCommandsJSONBody {
   return new SlashCommandBuilder()
     .setName(COMMAND_NAME)
-    .setDescription('VC Bridge のパネルを出す')
+    .setDescription('ほかのVCの音声を聴くパネルを出す')
     .setContexts(InteractionContextType.Guild)
     .toJSON();
 }
@@ -147,7 +153,7 @@ export class Panel {
   private async onCommand(interaction: ChatInputCommandInteraction): Promise<void> {
     if (!interaction.inCachedGuild()) {
       await interaction.reply({
-        content: 'このコマンドはサーバー内でのみ使えます。',
+        content: 'サーバー内で使用してください。',
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -175,14 +181,14 @@ export class Panel {
   private commandRefusal(interaction: ChatInputCommandInteraction<'cached'>): string | undefined {
     const { guild, user } = interaction;
     const channelId = guild.voiceStates.cache.get(user.id)?.channelId;
-    if (!channelId) return 'パネルを出すには、VCに参加してください。';
+    if (!channelId) return NOT_IN_VOICE;
     const bridge = this.manager.get(guild.id);
     if (bridge && bridge.outputChannelId !== channelId) return inUseMessage(bridge.outputChannelId);
     if (this.manager.isOpening(guild.id)) return BUSY;
 
     // The reply needs no permission, but the bot edits the panel on its own as itself.
     if (!interaction.appPermissions.has(PermissionFlagsBits.ViewChannel)) {
-      return 'Botがこのチャンネルを見られないため、パネルを出せません。';
+      return 'Botがこのチャンネルを見られないので、ここにはパネルを出せません。';
     }
     return undefined;
   }
@@ -194,7 +200,7 @@ export class Panel {
     const current = this.panels.get(guild.id);
     if (current && current.id !== message.id) {
       await interaction.reply({
-        content: `このパネルは古くなっています。新しいパネルを使ってください: ${current.url}`,
+        content: `古いパネルなので消しました。今のパネルはこちら: ${current.url}`,
         flags: MessageFlags.Ephemeral,
       });
       await deleteQuietly(message);
@@ -215,9 +221,10 @@ export class Panel {
       if (error instanceof UserError) {
         notice = error.message;
       } else {
-        logger.error('Panel interaction failed', {
+        logger.error('Could not carry out a panel operation', {
+          guildId: guild.id,
           customId: interaction.customId,
-          error: errorMessage(error),
+          error,
         });
         notice = 'エラーが発生しました。';
       }
@@ -230,7 +237,7 @@ export class Panel {
       else await interaction.update(view);
       if (notice) await interaction.followUp({ content: notice, flags: MessageFlags.Ephemeral });
     } catch (error) {
-      logger.warn('Could not answer a panel interaction', { error: errorMessage(error) });
+      logger.warn('Could not answer a panel operation', { guildId: guild.id, error });
       await this.refresh(guild.id);
     }
   }
@@ -242,8 +249,15 @@ export class Panel {
     const { guild, member, customId } = interaction;
     if (interaction.isChannelSelectMenu() && customId === ID.open) return this.open(interaction);
 
-    const bridge = requireControl(guild, this.manager.get(guild.id), member.id);
+    const bridge = this.manager.get(guild.id);
+    // The panel can still show a bridge that has just ended. Answering redraws it.
+    if (!bridge) return undefined;
+    requireControl(guild, bridge, member.id);
     if (interaction.isChannelSelectMenu()) {
+      if (interaction.values.length === 0) {
+        bridge.end('requested');
+        return undefined;
+      }
       const { allowed, rejected } = filterSources(
         guild,
         member,
@@ -265,23 +279,23 @@ export class Panel {
   ): Promise<string | undefined> {
     const { guild, member } = interaction;
     const output = guild.voiceStates.cache.get(member.id)?.channel;
-    if (!output) throw new UserError('まず音声を聴く側のVCに参加してください。');
+    if (!output) throw new UserError(NOT_IN_VOICE);
     if (output.type !== ChannelType.GuildVoice) {
-      throw new UserError('ステージチャンネルには対応していません。通常のVCに参加してください。');
+      throw new UserError('ステージチャンネルでは使用できません。');
     }
     const me = guild.members.me;
     if (!me || !output.joinable || !output.permissionsFor(me).has(PermissionFlagsBits.Speak)) {
-      throw new UserError(`Botが <#${output.id}> に参加または発言する権限がありません。`);
+      throw new UserError(`Botに <#${output.id}> へ参加して発言する権限がありません。`);
     }
     const { allowed, rejected } = filterSources(guild, member, output.id, interaction.values);
     const { failed } = await this.withProgress(
       interaction,
-      this.manager.open({ ownerId: member.id, outputChannel: output, sourceChannelIds: allowed })
+      this.manager.open({ outputChannel: output, sourceChannelIds: allowed })
     );
     return joinFailedNotice([...rejected, ...failed]);
   }
 
-  /** Shows the panel as connecting while a slow operation runs, then settles with it. */
+  /** Shows the panel as connecting while the operation runs, and resolves with its result. */
   private async withProgress<T>(
     interaction: MessageComponentInteraction<'cached'>,
     operation: Promise<T>
@@ -291,7 +305,7 @@ export class Panel {
     try {
       await interaction.update(this.render(interaction.guild));
     } catch (error) {
-      logger.warn('Could not show the progress', { error: errorMessage(error) });
+      logger.warn('Could not show the progress', { guildId: interaction.guildId, error });
     }
     return operation;
   }
@@ -309,45 +323,48 @@ export class Panel {
     try {
       await message.edit(this.render(message.guild));
     } catch (error) {
-      if (error instanceof DiscordAPIError && GONE_CODES.has(error.code)) {
+      if (isGone(error)) {
         if (this.panels.get(guildId) === message) this.panels.delete(guildId);
       } else {
-        logger.warn('Could not update the panel', { guildId, error: errorMessage(error) });
+        logger.warn('Could not update the panel', { guildId, error });
       }
     }
   }
 
+  /** While connecting, the panel keeps its layout with every control but the help disabled. */
   private render(guild: Guild): PanelView {
     const bridge = this.manager.get(guild.id);
-    if (this.manager.isOpening(guild.id) || bridge?.isUpdating) {
-      return panelView(card(COLOR_IDLE, heading('接続しています…')));
-    }
-    return bridge ? this.renderActive(guild, bridge) : this.renderIdle(guild);
+    if (bridge) return this.renderActive(guild, bridge, bridge.isUpdating);
+    return this.renderIdle(guild, this.manager.isOpening(guild.id));
   }
 
-  private renderIdle(guild: Guild): PanelView {
+  private renderIdle(guild: Guild, connecting: boolean): PanelView {
     const max = this.manager.availableSubBots(guild.id);
     const guide =
       max === 0
-        ? '利用できるサブBotがありません。管理者に連絡してください。'
-        : '聴きたいVCを選ぶと、選んだ人が参加しているVCにその音声を流します。';
+        ? '使えるサブBotがいません。管理者に知らせてください。'
+        : '選んだVCの音声を中継します';
     const notice = this.endNotices.get(guild.id);
 
     const select = new ChannelSelectMenuBuilder()
       .setCustomId(ID.open)
       .setChannelTypes(ChannelType.GuildVoice)
-      .setPlaceholder(`聴きたいVCを選択（最大 ${Math.max(max, 1)} 個）`)
+      .setPlaceholder(`聴きたいVCを選ぶ（${Math.max(max, 1)}個まで）`)
       .setMinValues(1)
       .setMaxValues(Math.max(max, 1))
-      .setDisabled(max === 0);
+      .setDisabled(max === 0 || connecting);
 
-    const lines = notice ? [`⚠️ ${notice}`, '', guide] : [guide];
+    const lines = notice && !connecting ? [`⚠️ ${notice}`, '', guide] : [guide];
     return panelView(
-      card(COLOR_IDLE, heading(), ...lines).addActionRowComponents(row(select), row(helpButton()))
+      card(
+        COLOR_IDLE,
+        heading(connecting ? CONNECTING : undefined),
+        ...lines
+      ).addActionRowComponents(row(select), row(helpButton()))
     );
   }
 
-  private renderActive(guild: Guild, bridge: Bridge): PanelView {
+  private renderActive(guild: Guild, bridge: Bridge, connecting: boolean): PanelView {
     const order = guildOrder(guild);
     const sources = bridge.sourceStates.sort((a, b) => order(a.channelId, b.channelId));
     const current = sources.map((source) => source.channelId);
@@ -356,19 +373,21 @@ export class Panel {
     const select = new ChannelSelectMenuBuilder()
       .setCustomId(ID.sources)
       .setChannelTypes(ChannelType.GuildVoice)
-      .setPlaceholder(`聴くVCを選び直す（最大 ${max} 個）`)
+      .setPlaceholder(`聴くVCを選び直す（${max}個まで）`)
       .setDefaultChannels(current)
-      .setMinValues(1)
-      .setMaxValues(max);
+      .setMinValues(0)
+      .setMaxValues(max)
+      .setDisabled(connecting);
     const disconnect = new ButtonBuilder()
       .setCustomId(ID.disconnect)
       .setLabel('切断')
-      .setStyle(ButtonStyle.Danger);
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(connecting);
 
     const container = card(
       COLOR_ACTIVE,
-      heading('聴いています'),
-      `<#${bridge.outputChannelId}> に流しています ・ 開始: <@${bridge.ownerId}>`
+      heading(connecting ? CONNECTING : '中継中'),
+      `<#${bridge.outputChannelId}> へ中継しています`
     )
       .addSeparatorComponents(new SeparatorBuilder())
       .addSectionComponents(
@@ -380,6 +399,7 @@ export class Panel {
                 .setCustomId(`${ID.toggle}${channelId}`)
                 .setLabel(enabled ? 'ON' : 'OFF')
                 .setStyle(enabled ? ButtonStyle.Success : ButtonStyle.Secondary)
+                .setDisabled(connecting)
             )
         )
       )
@@ -390,12 +410,10 @@ export class Panel {
 }
 
 /** Only the people in the output channel, who hear the bridge, may change it. */
-export function requireControl(guild: Guild, bridge: Bridge | undefined, userId: string): Bridge {
-  if (!bridge) throw new UserError(ENDED);
+function requireControl(guild: Guild, bridge: Bridge, userId: string): void {
   if (guild.voiceStates.cache.get(userId)?.channelId !== bridge.outputChannelId) {
-    throw new UserError(`操作するには <#${bridge.outputChannelId}> に参加してください。`);
+    throw new UserError(`操作できるのは <#${bridge.outputChannelId}> にいる人だけです。`);
   }
-  return bridge;
 }
 
 /**
@@ -427,7 +445,7 @@ export function filterSources(
         .has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect]);
     (permitted ? allowed : rejected).push(channelId);
   }
-  if (allowed.length === 0) throw new UserError('聴けるVCが選ばれていません。');
+  if (allowed.length === 0) throw new UserError('選んだVCはどれも聴けません。');
   return { allowed, rejected };
 }
 
@@ -458,15 +476,20 @@ async function deleteQuietly(message: Message<true>): Promise<void> {
   try {
     await message.delete();
   } catch (error) {
-    logger.debug('Could not delete an old panel', { error: errorMessage(error) });
+    if (!isGone(error)) {
+      logger.warn('Could not delete an old panel', { guildId: message.guildId, error });
+    }
   }
+}
+
+function isGone(error: unknown): boolean {
+  return error instanceof DiscordAPIError && GONE_CODES.has(error.code);
 }
 
 function panelView(container: ContainerBuilder): PanelView {
   return {
     components: [container],
     flags: MessageFlags.IsComponentsV2,
-    allowedMentions: { parse: [] },
   };
 }
 

@@ -5,7 +5,7 @@ import {
   type VoiceConnection,
 } from '@discordjs/voice';
 import type { Bot } from '../bots/Bot.js';
-import { errorMessage, logger } from '../logger.js';
+import { logger } from '../logger.js';
 
 /** How long a dropped connection may take to start reconnecting, and then to finish. */
 const RECONNECT_START_TIMEOUT = 5_000;
@@ -50,7 +50,7 @@ export async function joinVoice(bot: Bot, options: JoinOptions): Promise<VoiceCo
 
   // An 'error' event without a listener would crash the process.
   connection.on('error', (error) => {
-    logger.warn('Voice connection error', { ...context, error: error.message });
+    logger.warn('Voice connection error', { ...context, error });
   });
   connection.on(VoiceConnectionStatus.Destroyed, markLost);
   connection.on(VoiceConnectionStatus.Disconnected, () => {
@@ -63,7 +63,7 @@ export async function joinVoice(bot: Bot, options: JoinOptions): Promise<VoiceCo
         await entersState(connection, VoiceConnectionStatus.Ready, RECONNECT_READY_TIMEOUT);
       } catch (error) {
         if (lost) return;
-        logger.warn('Voice connection lost', { ...context, error: errorMessage(error) });
+        logger.warn('Could not reconnect to the voice channel', { ...context, error });
         markLost();
       }
     })();

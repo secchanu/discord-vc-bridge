@@ -13,7 +13,7 @@ import { SourceReceiver } from '../audio/SourceReceiver.js';
 import type { Bot } from '../bots/Bot.js';
 import type { BotPool } from '../bots/BotPool.js';
 import { UserError } from '../errors.js';
-import { errorMessage, logger } from '../logger.js';
+import { logger } from '../logger.js';
 import type { joinVoice } from './voice.js';
 
 const { OpusEncoder } = opus;
@@ -21,8 +21,7 @@ const { OpusEncoder } = opus;
 /** How long the output channel may stay without listeners before the bridge closes itself. */
 export const EMPTY_TIMEOUT = 30_000;
 
-export const ENDED = 'ブリッジは終了しています。';
-export const BUSY = '他の操作を処理中です。少し待ってからお試しください。';
+export const BUSY = 'ほかの操作の途中です。少し待ってからやり直してください。';
 
 export type EndReason =
   | 'requested'
@@ -33,6 +32,13 @@ export type EndReason =
   | 'player-stopped'
   | 'shutdown';
 
+/** Ends that nobody asked for and that the bot did not decide on. */
+const UNEXPECTED_ENDS: ReadonlySet<EndReason> = new Set([
+  'output-lost',
+  'sources-lost',
+  'player-stopped',
+]);
+
 export interface BridgeDeps {
   main: Bot;
   pool: BotPool;
@@ -41,7 +47,6 @@ export interface BridgeDeps {
 }
 
 export interface OpenRequest {
-  ownerId: string;
   outputChannel: VoiceChannel;
   sourceChannelIds: readonly string[];
 }
@@ -69,7 +74,6 @@ interface Source {
 export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }> {
   readonly guildId: string;
   readonly outputChannelId: string;
-  readonly ownerId: string;
 
   private readonly deps: BridgeDeps;
   private readonly mixer: Mixer;
@@ -84,13 +88,12 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
     this.deps = deps;
     this.guildId = request.outputChannel.guildId;
     this.outputChannelId = request.outputChannel.id;
-    this.ownerId = request.ownerId;
 
     const encoder = new OpusEncoder(SAMPLE_RATE, CHANNELS);
     encoder.setBitrate(request.outputChannel.bitrate);
-    this.mixer = new Mixer(encoder);
+    this.mixer = new Mixer(encoder, { guildId: this.guildId });
     this.mixer.player.on('error', (error) => {
-      logger.error('Audio player error', { guildId: this.guildId, error: error.message });
+      logger.error('Audio player error', { guildId: this.guildId, error });
     });
     this.mixer.player.on('stateChange', (_old, state) => {
       if (state.status === AudioPlayerStatus.Idle) this.end('player-stopped');
@@ -128,7 +131,6 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
         guildId: bridge.guildId,
         outputChannelId: bridge.outputChannelId,
         sourceChannelIds: [...bridge.sources.keys()],
-        ownerId: bridge.ownerId,
       });
       return { bridge, failed };
     } catch (error) {
@@ -156,7 +158,7 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
    * its sub bot is out of that order. Resolves with the channels that could not be joined.
    */
   async setSources(channelIds: readonly string[]): Promise<string[]> {
-    if (this.ended) throw new UserError(ENDED);
+    if (this.ended) return [];
     if (this.updating) throw new UserError(BUSY);
     this.updating = true;
     try {
@@ -166,7 +168,13 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
       const usable = pool.all.filter((bot) => held.has(bot) || free.has(bot));
       const placed = new Map(channelIds.map((channelId, index) => [channelId, usable[index]]));
       for (const source of [...this.sources.values()]) {
-        if (placed.get(source.channelId) !== source.bot) this.removeSource(source);
+        if (placed.get(source.channelId) === source.bot) continue;
+        this.removeSource(source);
+        logger.info('Source removed', {
+          bot: source.bot.label,
+          guildId: this.guildId,
+          channelId: source.channelId,
+        });
       }
       const failed = await this.connectSources(channelIds.filter((id) => !this.sources.has(id)));
       if (this.sources.size === 0) this.end('sources-lost');
@@ -191,8 +199,9 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
       selfMute: true,
       selfDeaf: !source.enabled,
     });
-    if (!sent) logger.warn('Could not update self-deafen', { channelId, enabled: source.enabled });
-    logger.info('Source toggled', { guildId: this.guildId, channelId, enabled: source.enabled });
+    const context = { bot: source.bot.label, guildId: this.guildId, channelId };
+    if (!sent) logger.warn('Could not update self-deafen', { ...context, enabled: source.enabled });
+    logger.info('Source toggled', { ...context, enabled: source.enabled });
   }
 
   /** Reacts to voice state changes in this bridge's guild, as seen by the main bot. */
@@ -231,7 +240,8 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
       this.output.destroy();
     }
 
-    logger.info('Bridge ended', { guildId: this.guildId, reason });
+    const level = UNEXPECTED_ENDS.has(reason) ? 'warn' : 'info';
+    logger[level]('Bridge ended', { guildId: this.guildId, reason });
     this.emit('end', reason);
   }
 
@@ -279,6 +289,7 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
         onAudio: () => {
           this.mixer.wake();
         },
+        logContext: { guildId: this.guildId, channelId },
       });
       source = { channelId, bot, connection, receiver, enabled: true };
       this.sources.set(channelId, source);
@@ -287,10 +298,11 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
       return true;
     } catch (error) {
       pool.release(this.guildId, bot);
-      logger.warn('Source connection failed', {
+      logger.warn('Could not connect a source', {
         bot: bot.label,
+        guildId: this.guildId,
         channelId,
-        error: errorMessage(error),
+        error,
       });
       return false;
     }
@@ -298,7 +310,11 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
 
   private loseSource(source: Source): void {
     if (this.sources.get(source.channelId) !== source) return;
-    logger.warn('Source lost', { bot: source.bot.label, channelId: source.channelId });
+    logger.warn('Source lost', {
+      bot: source.bot.label,
+      guildId: this.guildId,
+      channelId: source.channelId,
+    });
     this.removeSource(source);
     // While the sources are being replaced, setSources decides once the new ones are joined.
     if (this.sources.size === 0 && !this.updating) this.end('sources-lost');
@@ -339,5 +355,5 @@ function canJoin(bot: Bot, channelId: string): boolean {
 }
 
 export function joinFailedMessage(channelIds: readonly string[]): string {
-  return `次のVCには接続できませんでした: ${channelIds.map((id) => `<#${id}>`).join(', ')}`;
+  return `接続できなかったVC: ${channelIds.map((id) => `<#${id}>`).join(', ')}`;
 }

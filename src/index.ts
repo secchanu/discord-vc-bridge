@@ -6,14 +6,14 @@ import { BridgeManager } from './bridge/BridgeManager.js';
 import { joinVoice } from './bridge/voice.js';
 import { parseConfig } from './config.js';
 import { ConfigurationError } from './errors.js';
-import { errorMessage, logger } from './logger.js';
+import { logger } from './logger.js';
 import { buildCommand, Panel } from './ui/panel.js';
 
 async function main(): Promise<void> {
   loadEnvFile();
   const config = parseConfig(process.env);
   logger.setLevel(config.logLevel);
-  logger.debug('Voice dependencies', { report: generateDependencyReport() });
+  logger.debug(`Voice dependencies\n${generateDependencyReport()}`);
 
   const [mainBot, subBots] = await Promise.all([
     loginBot('main', config.mainToken),
@@ -32,7 +32,7 @@ async function main(): Promise<void> {
   const panel = new Panel(manager);
   mainBot.client.on(Events.InteractionCreate, (interaction) => {
     panel.handle(interaction).catch((error: unknown) => {
-      logger.error('Interaction handling failed', { error: errorMessage(error) });
+      logger.error('Could not handle an interaction', { guildId: interaction.guildId, error });
     });
   });
   logger.info('VC Bridge is ready', { subBots: subBots.length });
@@ -69,10 +69,7 @@ async function loginSubBots(tokens: readonly string[]): Promise<Bot[]> {
   results.forEach((result, index) => {
     if (result.status === 'fulfilled') bots.push(result.value);
     else {
-      logger.error('Sub bot is unavailable', {
-        bot: `sub-${index + 1}`,
-        error: errorMessage(result.reason),
-      });
+      logger.warn('Sub bot is unavailable', { bot: `sub-${index + 1}`, error: result.reason });
     }
   });
   if (bots.length === 0) throw new Error('No sub bot could log in');
@@ -98,16 +95,16 @@ async function registerCommand(mainBot: Bot): Promise<void> {
 }
 
 process.on('unhandledRejection', (reason) => {
-  logger.error('Unhandled promise rejection', { reason: errorMessage(reason) });
+  logger.error('Unhandled promise rejection', { error: reason });
 });
 
 process.on('uncaughtException', (error) => {
-  logger.error('Uncaught exception', { error: error.message, stack: error.stack });
+  logger.error('Uncaught exception', { error });
   process.exit(1);
 });
 
 main().catch((error: unknown) => {
   if (error instanceof ConfigurationError) logger.error(error.message);
-  else logger.error('Startup failed', { error: errorMessage(error) });
+  else logger.error('Could not start', { error });
   process.exit(1);
 });

@@ -22,7 +22,7 @@ describe('JitterBuffer', () => {
     assert.deepEqual([buffer.shift(), buffer.shift(), buffer.shift()].map(firstSample), [1, 2, 3]);
   });
 
-  test('溜まりきらない短い発話も、待機が溜める時間に達すれば再生される', () => {
+  test('指定フレーム数に満たない短い発話も、その数のフレーム分待てば再生される', () => {
     const buffer = new JitterBuffer({ primeFrames: 3 });
     buffer.push(pcm(7));
 

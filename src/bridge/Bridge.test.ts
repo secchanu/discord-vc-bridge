@@ -10,7 +10,6 @@ function setup(failing: string[] = []) {
   const fakes = fakeBridgeDeps({ failing });
   const open = async (sourceChannelIds: string[]) => {
     const result = await Bridge.open(fakes.deps, {
-      ownerId: 'listener',
       outputChannel: fakes.outputChannel(),
       sourceChannelIds,
     });
@@ -34,6 +33,17 @@ describe('Bridge', () => {
       assert.deepEqual(failed, ['b']);
       assert.deepEqual(sources(bridge), ['a']);
       assert.equal(freeBots(), 2);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('サブBotより多くのVCを渡されると、余ったVCを接続できなかったVCとして返す', async () => {
+    const { open, sources } = setup();
+    const { bridge, failed } = await open(['a', 'b', 'c', 'd']);
+    try {
+      assert.deepEqual(failed, ['d']);
+      assert.deepEqual(sources(bridge), ['a', 'b', 'c']);
     } finally {
       bridge.end('requested');
     }
@@ -147,7 +157,21 @@ describe('Bridge', () => {
     }
   });
 
-  test('サブBotが他のVCへ移されたり切断されたりしたら、そのVCをソースから外す', async () => {
+  test('聴くVCを選び直している途中は、次の選び直しを受け付けない', async () => {
+    const { open, sources } = setup();
+    const { bridge } = await open(['a']);
+    try {
+      const first = bridge.setSources(['a', 'b']);
+      await assert.rejects(bridge.setSources(['c']), UserError);
+      await first;
+
+      assert.deepEqual(sources(bridge), ['a', 'b']);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('サブBotがほかのVCへ移されたり切断されたりしたら、そのVCをソースから外す', async () => {
     const { open, freeBots, sources } = setup();
     const { bridge } = await open(['a', 'b']);
     try {

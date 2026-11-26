@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client, DiscordjsErrorCodes, Events, GatewayIntentBits } from 'discord.js';
-import { errorMessage, logger } from '../logger.js';
+import { logger } from '../logger.js';
 
 export interface Bot {
   /** Label used in logs ("main", "sub-1", ...). */
@@ -39,11 +39,7 @@ export async function loginBot(label: string, token: string): Promise<Bot> {
       const code = (error as { code?: unknown }).code;
       const permanent = typeof code === 'string' && PERMANENT_LOGIN_ERRORS.includes(code);
       if (permanent || attempt >= LOGIN_ATTEMPTS) throw error;
-      logger.warn('Bot login failed, retrying', {
-        bot: label,
-        attempt,
-        error: errorMessage(error),
-      });
+      logger.warn('Could not log in, retrying', { bot: label, attempt, error });
       await sleep(LOGIN_RETRY_DELAY * attempt);
     }
   }

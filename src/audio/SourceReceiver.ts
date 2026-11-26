@@ -1,7 +1,7 @@
 import { EndBehaviorType } from '@discordjs/voice';
 import type { EventEmitter } from 'node:events';
 import type { Readable } from 'node:stream';
-import { errorMessage, logger } from '../logger.js';
+import { logger, type LogContext } from '../logger.js';
 import { JitterBuffer } from './JitterBuffer.js';
 
 /** The part of @discordjs/voice's VoiceReceiver that SourceReceiver relies on. */
@@ -20,6 +20,8 @@ export interface SourceReceiverOptions {
   createDecoder: () => OpusDecoder;
   /** Called whenever new audio has been queued. */
   onAudio: () => void;
+  /** Added to the receiver's logs. */
+  logContext?: LogContext;
 }
 
 interface Speaker {
@@ -102,7 +104,7 @@ export class SourceReceiver {
       this.onPacket(current, userId, packet);
     });
     stream.on('error', (error) => {
-      logger.debug('Audio receive stream failed', { userId, error: error.message });
+      logger.debug('Could not receive audio', { ...this.options.logContext, userId, error });
     });
     stream.once('close', () => {
       if (current.stream !== stream) return;
@@ -116,7 +118,7 @@ export class SourceReceiver {
     try {
       pcm = speaker.decoder.decode(packet);
     } catch (error) {
-      logger.debug('Opus decode failed', { userId, error: errorMessage(error) });
+      logger.debug('Could not decode audio', { ...this.options.logContext, userId, error });
       return;
     }
     speaker.buffer.push(toSamples(pcm));
