@@ -22,6 +22,8 @@ export interface SourceReceiverOptions {
   onAudio: () => void;
   /** Added to the receiver's logs. */
   logContext?: LogContext;
+  /** Whether the receiver starts enabled. Defaults to true. */
+  enabled?: boolean;
 }
 
 interface Speaker {
@@ -41,12 +43,13 @@ export class SourceReceiver {
   private readonly receiver: VoiceReceiverLike;
   private readonly options: SourceReceiverOptions;
   private readonly speakers = new Map<string, Speaker>();
-  private enabled = true;
+  private enabled: boolean;
   private destroyed = false;
 
   constructor(receiver: VoiceReceiverLike, options: SourceReceiverOptions) {
     this.receiver = receiver;
     this.options = options;
+    this.enabled = options.enabled ?? true;
     receiver.speaking.on('start', this.onSpeakingStart);
     receiver.ssrcMap.on('delete', this.onUserLeft);
   }

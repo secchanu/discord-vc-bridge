@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
   ChannelType,
+  ComponentType,
   MessageFlags,
   PermissionFlagsBits,
   type Guild,
@@ -107,6 +108,8 @@ interface ComponentJSON {
   content?: string;
   components?: ComponentJSON[];
   accessory?: ComponentJSON;
+  type?: number;
+  style?: number;
 }
 
 /** Every component in the view, outermost first. */
@@ -123,6 +126,42 @@ function flatten(view: View): ComponentJSON[] {
 
 function customIds(view: View): string[] {
   return flatten(view).flatMap((component) => component.custom_id ?? []);
+}
+
+const LISTEN = 'vcb:listen:';
+
+/** The choices of what to hear, in the order of their buttons. */
+function listenChoices(view: View): string[] {
+  return customIds(view).flatMap((id) => (id.startsWith(LISTEN) ? id.slice(LISTEN.length) : []));
+}
+
+/** The choices of what to hear whose buttons can be pressed. */
+function enabledChoices(view: View): string[] {
+  return flatten(view).flatMap((component) =>
+    !component.disabled && component.custom_id?.startsWith(LISTEN)
+      ? component.custom_id.slice(LISTEN.length)
+      : []
+  );
+}
+
+/** Each section's text, with the choice of what to hear and the style of the button beside it. */
+function sections(view: View) {
+  return flatten(view)
+    .filter((component) => component.type === ComponentType.Section)
+    .map((section) => ({
+      text: (section.components ?? []).map((component) => component.content ?? '').join('\n'),
+      choice: section.accessory?.custom_id?.slice(LISTEN.length),
+      style: section.accessory?.style,
+    }));
+}
+
+/** The sections of the sources, each with its channel. */
+function sourceRows(view: View) {
+  return sections(view).flatMap((section) =>
+    section.choice?.startsWith('only:')
+      ? [{ ...section, channelId: section.choice.slice('only:'.length) }]
+      : []
+  );
 }
 
 function texts(view: View): string {
@@ -335,10 +374,7 @@ describe('Panel', () => {
     const bridge = manager.get(GUILD);
     try {
       assert.equal(bridge?.outputChannelId, OUTPUT);
-      assert.deepEqual(
-        bridge.sourceStates.map((source) => source.channelId),
-        ['a', 'b']
-      );
+      assert.deepEqual(bridge.sourceChannelIds, ['a', 'b']);
     } finally {
       bridge?.end('requested');
     }
@@ -353,10 +389,7 @@ describe('Panel', () => {
     const replies = await press(message, 'vcb:open', 'listener', ['a', 'locked']);
     const bridge = manager.get(GUILD);
     try {
-      assert.deepEqual(
-        bridge?.sourceStates.map((source) => source.channelId),
-        ['a']
-      );
+      assert.deepEqual(bridge?.sourceChannelIds, ['a']);
       assert.equal(replies.length, 1);
       const [reply] = replies;
       assert.equal(reply?.flags, MessageFlags.Ephemeral);
@@ -415,6 +448,68 @@ describe('Panel', () => {
     }
   });
 
+  test('聴き方のボタンを押すと、その聴き方に切り替える', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    try {
+      await press(message, `${LISTEN}only:b`, 'listener');
+      assert.deepEqual(bridge.listening, { only: 'b' });
+
+      await press(message, `${LISTEN}all`, 'listener');
+      assert.equal(bridge.listening, 'all');
+
+      await press(message, `${LISTEN}none`, 'listener');
+      assert.equal(bridge.listening, 'none');
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('今と同じ聴き方を選ぶボタンは押せなくする', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    const latest = () => {
+      const view = message.views.at(-1);
+      assert.ok(view);
+      return view;
+    };
+    try {
+      await press(message, `${LISTEN}only:b`, 'listener');
+      assert.deepEqual(enabledChoices(latest()), ['all', 'only:a']);
+
+      await press(message, `${LISTEN}all`, 'listener');
+      assert.deepEqual(enabledChoices(latest()), ['none', 'only:a', 'only:b']);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('今のパネルにないボタンを押しても何も変えず、今のパネルに描き直す', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    try {
+      // A control the panel no longer has, left on a panel posted before the bot restarted.
+      const replies = await press(message, 'vcb:toggle:a', 'listener');
+
+      assert.equal(replies.length, 0);
+      assert.equal(bridge.listening, 'none');
+      const latest = message.views.at(-1);
+      assert.ok(latest);
+      assert.ok(customIds(latest).includes(`${LISTEN}only:a`));
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
   test('終了したブリッジの表示が残ったパネルを操作すると、断らずにパネルを開く前の表示にする', async () => {
     const { messages, runCommand, press, open } = panelSetup();
     await runCommand();
@@ -423,7 +518,7 @@ describe('Panel', () => {
     const { bridge } = await open();
     bridge.end('requested');
 
-    const replies = await press(message, 'vcb:toggle:a', 'listener');
+    const replies = await press(message, 'vcb:disconnect', 'listener');
 
     assert.equal(replies.length, 0);
     const latest = message.views.at(-1);
@@ -431,25 +526,99 @@ describe('Panel', () => {
     assert.deepEqual(customIds(latest), ['vcb:open', 'vcb:help']);
   });
 
-  test('パネルには、聴いているVCをサーバーでVCが並ぶ順に出す', async () => {
+  test('パネルには、聴くVCをサーバーでVCが並ぶ順に1つずつ出し、横にそのVCだけを再生するボタンを置く', async () => {
     const { messages, runCommand, press, open } = panelSetup();
     await runCommand();
     const [message] = messages;
     assert.ok(message);
     const { bridge } = await open(['b', 'a']);
     try {
-      await press(message, 'vcb:toggle:a', 'listener');
+      await press(message, `${LISTEN}all`, 'listener');
 
       const latest = message.views.at(-1);
       assert.ok(latest);
-      const toggles = customIds(latest).filter((id) => id.startsWith('vcb:toggle:'));
-      assert.deepEqual(toggles, ['vcb:toggle:a', 'vcb:toggle:b']);
+      const rows = sourceRows(latest);
+      assert.deepEqual(
+        rows.map((row) => row.channelId),
+        ['a', 'b']
+      );
+      assert.ok(rows.every((row) => row.text.includes(`<#${row.channelId}>`)));
     } finally {
       bridge.end('requested');
     }
   });
 
-  test(`聴いているVCが${MAX_SUB_BOTS}個でも、パネルの部品はメッセージの上限の40個に収まる`, async () => {
+  test('再生しているVCとミュートしているVCは、文でも見分けられる', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    const marks = () => {
+      const latest = message.views.at(-1);
+      assert.ok(latest);
+      const [a, b] = sourceRows(latest).map((row) => row.text.replace(`<#${row.channelId}>`, ''));
+      return { a, b };
+    };
+    try {
+      await press(message, `${LISTEN}only:b`, 'listener');
+      const { a, b } = marks();
+      assert.notEqual(a, b);
+
+      await press(message, `${LISTEN}all`, 'listener');
+      assert.deepEqual(marks(), { a: b, b });
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('再生しているVCとミュートしているVCは、ボタンの色でも見分けられる', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    const styles = () => {
+      const latest = message.views.at(-1);
+      assert.ok(latest);
+      const [a, b] = sourceRows(latest).map((row) => row.style);
+      return { a, b };
+    };
+    try {
+      await press(message, `${LISTEN}only:b`, 'listener');
+      const { a, b } = styles();
+      assert.notEqual(a, b);
+
+      await press(message, `${LISTEN}all`, 'listener');
+      assert.deepEqual(styles(), { a: b, b });
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('パネルの上には、すべて再生しているときはすべてミュートにするボタンを、ほかのときはすべて再生するボタンを置く', async () => {
+    const { messages, runCommand, press, open } = panelSetup();
+    await runCommand();
+    const [message] = messages;
+    assert.ok(message);
+    const { bridge } = await open();
+    const statusChoice = () => {
+      const latest = message.views.at(-1);
+      assert.ok(latest);
+      return sections(latest)[0]?.choice;
+    };
+    try {
+      await press(message, `${LISTEN}all`, 'listener');
+      assert.equal(statusChoice(), 'none');
+
+      await press(message, `${LISTEN}none`, 'listener');
+      assert.equal(statusChoice(), 'all');
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test(`聴くVCが${MAX_SUB_BOTS}個でも、すべてをパネルに出し、部品はメッセージの上限の40個に収まる`, async () => {
     const { messages, runCommand, press, open } = panelSetup(MAX_SUB_BOTS);
     await runCommand();
     const [message] = messages;
@@ -457,12 +626,12 @@ describe('Panel', () => {
     const channelIds = Array.from({ length: MAX_SUB_BOTS }, (_, index) => `vc-${index}`);
     const { bridge } = await open(channelIds);
     try {
-      await press(message, 'vcb:toggle:vc-0', 'listener');
+      await press(message, `${LISTEN}none`, 'listener');
 
       const latest = message.views.at(-1);
       assert.ok(latest);
       assert.equal(
-        customIds(latest).filter((id) => id.startsWith('vcb:toggle:')).length,
+        listenChoices(latest).filter((choice) => choice.startsWith('only:')).length,
         MAX_SUB_BOTS
       );
       assert.ok(flatten(latest).length <= 40);
@@ -507,8 +676,8 @@ describe('Panel', () => {
         onLost.get('a')?.();
 
         await message.viewMatching(1, (view) => {
-          const ids = customIds(view);
-          return ids.includes('vcb:toggle:b') && !ids.includes('vcb:toggle:a');
+          const options = listenChoices(view);
+          return options.includes('only:b') && !options.includes('only:a');
         });
       } finally {
         bridge.end('requested');
@@ -566,7 +735,7 @@ describe('Panel', () => {
       try {
         onLost.get('a')?.();
 
-        await previous.viewMatching(1, (view) => customIds(view).includes('vcb:toggle:b'));
+        await previous.viewMatching(1, (view) => listenChoices(view).includes('only:b'));
       } finally {
         bridge.end('requested');
       }

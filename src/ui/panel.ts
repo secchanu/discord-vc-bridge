@@ -28,9 +28,12 @@ import {
 import {
   BUSY,
   EMPTY_TIMEOUT,
+  isHeard,
+  isSameListening,
   joinFailedMessage,
   type Bridge,
   type EndReason,
+  type Listening,
 } from '../bridge/Bridge.js';
 import { inUseMessage, type BridgeManager } from '../bridge/BridgeManager.js';
 import { UserError } from '../errors.js';
@@ -41,7 +44,8 @@ export const COMMAND_NAME = 'vc-bridge';
 const ID = {
   open: 'vcb:open',
   sources: 'vcb:sources',
-  toggle: 'vcb:toggle:',
+  /** Followed by the choice, as listeningValue writes it. */
+  listen: 'vcb:listen:',
   disconnect: 'vcb:disconnect',
   help: 'vcb:help',
 } as const;
@@ -77,10 +81,13 @@ const HELP_TEXT = [
   '**始め方**',
   '1. VCに参加する',
   '2. パネルで、聴きたいVCを選ぶ',
+  '3. 「ソロ再生」か「すべて再生」を押す。始めたときは、すべてのVCをミュートしている',
   '',
   '**中継中の操作**',
+  '- ソロ再生：そのVCだけを再生する',
+  '- すべて再生：すべてのVCを再生する',
+  '- すべてミュート：すべてのVCをミュートする',
   '- 聴くVCを選び直す：聴くVCを足したり外したりする',
-  '- ON/OFF：VCごとに、聴くかどうかを切り替える',
   '- 切断：中継を終える',
   '',
   '**補足**',
@@ -263,13 +270,18 @@ export class Panel {
         member,
         bridge.outputChannelId,
         interaction.values,
-        new Set(bridge.sourceStates.map((source) => source.channelId))
+        new Set(bridge.sourceChannelIds)
       );
       const failed = await this.withProgress(interaction, bridge.setSources(allowed));
       return joinFailedNotice([...rejected, ...failed]);
     }
+    // A panel posted before the bot restarted may show controls the panel no longer has. They
+    // do nothing.
     if (customId === ID.disconnect) bridge.end('requested');
-    else if (customId.startsWith(ID.toggle)) bridge.toggleSource(customId.slice(ID.toggle.length));
+    else if (customId.startsWith(ID.listen)) {
+      const listening = parseListening(customId.slice(ID.listen.length));
+      if (listening) bridge.setListening(listening);
+    }
     return undefined;
   }
 
@@ -366,15 +378,48 @@ export class Panel {
 
   private renderActive(guild: Guild, bridge: Bridge, connecting: boolean): PanelView {
     const order = guildOrder(guild);
-    const sources = bridge.sourceStates.sort((a, b) => order(a.channelId, b.channelId));
-    const current = sources.map((source) => source.channelId);
-    const max = current.length + this.manager.availableSubBots(guild.id);
+    const sources = bridge.sourceChannelIds.sort(order);
+    const max = sources.length + this.manager.availableSubBots(guild.id);
+    const { listening } = bridge;
 
-    const select = new ChannelSelectMenuBuilder()
+    const choose = (choice: Listening, label: string, style: ButtonStyle) =>
+      new ButtonBuilder()
+        .setCustomId(`${ID.listen}${listeningValue(choice)}`)
+        .setLabel(label)
+        .setStyle(style)
+        .setDisabled(connecting || isSameListening(choice, listening));
+    const status = new SectionBuilder()
+      .addTextDisplayComponents(
+        text(
+          [
+            heading(connecting ? CONNECTING : '中継中'),
+            `<#${bridge.outputChannelId}> へ中継しています`,
+          ].join('\n')
+        )
+      )
+      .setButtonAccessory(
+        listening === 'all'
+          ? choose('none', 'すべてミュート', ButtonStyle.Secondary)
+          : choose('all', 'すべて再生', ButtonStyle.Primary)
+      );
+    const sourceRows = sources.map((channelId) => {
+      const heard = isHeard(listening, channelId);
+      return new SectionBuilder()
+        .addTextDisplayComponents(text(`${heard ? '🔊' : '🔇'} <#${channelId}>`))
+        .setButtonAccessory(
+          choose(
+            { only: channelId },
+            'ソロ再生',
+            heard ? ButtonStyle.Success : ButtonStyle.Secondary
+          )
+        );
+    });
+
+    const sourcesMenu = new ChannelSelectMenuBuilder()
       .setCustomId(ID.sources)
       .setChannelTypes(ChannelType.GuildVoice)
       .setPlaceholder(`聴くVCを選び直す（${max}個まで）`)
-      .setDefaultChannels(current)
+      .setDefaultChannels(sources)
       .setMinValues(0)
       .setMaxValues(max)
       .setDisabled(connecting);
@@ -384,29 +429,26 @@ export class Panel {
       .setStyle(ButtonStyle.Danger)
       .setDisabled(connecting);
 
-    const container = card(
-      COLOR_ACTIVE,
-      heading(connecting ? CONNECTING : '中継中'),
-      `<#${bridge.outputChannelId}> へ中継しています`
-    )
-      .addSeparatorComponents(new SeparatorBuilder())
-      .addSectionComponents(
-        sources.map(({ channelId, enabled }) =>
-          new SectionBuilder()
-            .addTextDisplayComponents(text(`${enabled ? '🔊' : '🔇'} <#${channelId}>`))
-            .setButtonAccessory(
-              new ButtonBuilder()
-                .setCustomId(`${ID.toggle}${channelId}`)
-                .setLabel(enabled ? 'ON' : 'OFF')
-                .setStyle(enabled ? ButtonStyle.Success : ButtonStyle.Secondary)
-                .setDisabled(connecting)
-            )
-        )
-      )
-      .addSeparatorComponents(new SeparatorBuilder())
-      .addActionRowComponents(row(select), row(disconnect, helpButton()));
-    return panelView(container);
+    // At most 40 components fit in a message. MAX_SUB_BOTS sources leave room for one separator.
+    return panelView(
+      new ContainerBuilder()
+        .setAccentColor(COLOR_ACTIVE)
+        .addSectionComponents(status, ...sourceRows)
+        .addActionRowComponents(row(sourcesMenu))
+        .addSeparatorComponents(new SeparatorBuilder())
+        .addActionRowComponents(row(disconnect, helpButton()))
+    );
   }
+}
+
+function listeningValue(listening: Listening): string {
+  return typeof listening === 'object' ? `only:${listening.only}` : listening;
+}
+
+function parseListening(value: string): Listening | undefined {
+  if (value === 'all' || value === 'none') return value;
+  if (value.startsWith('only:')) return { only: value.slice('only:'.length) };
+  return undefined;
 }
 
 /** Only the people in the output channel, who hear the bridge, may change it. */

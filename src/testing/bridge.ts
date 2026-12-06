@@ -12,18 +12,29 @@ export const OUTPUT = 'output';
 
 export class FakeConnection {
   state: { status: VoiceConnectionStatus } = { status: VoiceConnectionStatus.Ready };
+  selfDeaf: boolean;
   readonly rejoins: { selfDeaf: boolean }[] = [];
+  /** The users whose audio has been asked for, in order. */
+  readonly subscriptions: string[] = [];
   readonly receiver = {
     speaking: Object.assign(new EventEmitter(), { users: new Map<string, number>() }),
     ssrcMap: new EventEmitter(),
-    subscribe: () => new PassThrough({ objectMode: true }),
+    subscribe: (userId: string) => {
+      this.subscriptions.push(userId);
+      return new PassThrough({ objectMode: true });
+    },
   };
+
+  constructor(selfDeaf: boolean) {
+    this.selfDeaf = selfDeaf;
+  }
 
   subscribe(): undefined {
     return undefined;
   }
 
   rejoin(config: { selfDeaf: boolean }): boolean {
+    this.selfDeaf = config.selfDeaf;
     this.rejoins.push(config);
     return true;
   }
@@ -48,7 +59,7 @@ export function fakeBridgeDeps(
   const joined = new Map<string, string>();
   const join = (bot: Bot, joinOptions: JoinOptions): Promise<VoiceConnection> => {
     if (failing.includes(joinOptions.channelId)) return Promise.reject(new Error('join failed'));
-    const connection = new FakeConnection();
+    const connection = new FakeConnection(joinOptions.selfDeaf);
     connections.set(joinOptions.channelId, connection);
     joined.set(joinOptions.channelId, bot.label);
     onLost.set(joinOptions.channelId, joinOptions.onLost);

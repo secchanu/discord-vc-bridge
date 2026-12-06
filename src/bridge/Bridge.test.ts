@@ -17,8 +17,11 @@ function setup(failing: string[] = []) {
     result.bridge.on('end', (reason) => ends.push(reason));
     return { ...result, ends };
   };
-  const sources = (bridge: Bridge) => bridge.sourceStates.map((source) => source.channelId);
-  return { ...fakes, open, sources };
+  const sources = (bridge: Bridge) => bridge.sourceChannelIds;
+  /** The sources whose sub bots are not deafened, so that their audio is heard. */
+  const heard = (bridge: Bridge) =>
+    bridge.sourceChannelIds.filter((id) => fakes.connections.get(id)?.selfDeaf === false);
+  return { ...fakes, open, sources, heard };
 }
 
 function voiceState(id: string, channelId: string | null): VoiceState {
@@ -184,19 +187,89 @@ describe('Bridge', () => {
     }
   });
 
-  test('VCをOFFにするとそのサブBotがスピーカーミュートになり、ONに戻すと解除される', async () => {
-    const { open, connections } = setup();
-    const { bridge } = await open(['a']);
+  test('中継を始めたときは、どのVCの音声も受け取らず、すべてのサブBotがスピーカーミュートになっている', async () => {
+    const { open, heard, connections } = setup();
+    const { bridge } = await open(['a', 'b']);
     try {
-      bridge.toggleSource('a');
-      assert.deepEqual(bridge.sourceStates, [{ channelId: 'a', enabled: false }]);
-      bridge.toggleSource('a');
+      connections.get('a')?.receiver.speaking.emit('start', 'speaker');
+
+      assert.equal(bridge.listening, 'none');
+      assert.deepEqual(connections.get('a')?.subscriptions, []);
+      assert.deepEqual(heard(bridge), []);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('VCを1つだけ聴くと、ほかのVCのサブBotだけがスピーカーミュートになり、すべて聴くに戻すと解除される', async () => {
+    const { open, connections, heard } = setup();
+    const { bridge } = await open(['a', 'b']);
+    try {
+      bridge.setListening('all');
+      bridge.setListening({ only: 'a' });
+      assert.deepEqual(heard(bridge), ['a']);
+      bridge.setListening('all');
 
       assert.deepEqual(
         connections.get('a')?.rejoins.map((config) => config.selfDeaf),
-        [true, false]
+        [false]
       );
-      assert.deepEqual(bridge.sourceStates, [{ channelId: 'a', enabled: true }]);
+      assert.deepEqual(
+        connections.get('b')?.rejoins.map((config) => config.selfDeaf),
+        [false, true, false]
+      );
+      assert.deepEqual(heard(bridge), ['a', 'b']);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('どのVCも聴かないと、どのVCの音声も受け取らず、すべてのサブBotがスピーカーミュートになり、中継は続く', async () => {
+    const { open, heard, connections } = setup();
+    const { bridge, ends } = await open(['a', 'b']);
+    try {
+      bridge.setListening('all');
+      bridge.setListening('none');
+      connections.get('a')?.receiver.speaking.emit('start', 'speaker');
+
+      assert.deepEqual(connections.get('a')?.subscriptions, []);
+      assert.deepEqual(heard(bridge), []);
+      assert.deepEqual(ends, []);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('聴くVCを選び直しても、聴き方は変わらず、足したVCも同じ聴き方に従う', async () => {
+    const { open, heard, connections } = setup();
+    const { bridge } = await open(['b']);
+    try {
+      bridge.setListening({ only: 'b' });
+      // 'a' comes first in the given order, so 'b' changes its sub bot and joins again.
+      await bridge.setSources(['a', 'b']);
+      connections.get('a')?.receiver.speaking.emit('start', 'speaker');
+
+      assert.deepEqual(bridge.listening, { only: 'b' });
+      assert.deepEqual(heard(bridge), ['b']);
+      assert.deepEqual(connections.get('a')?.subscriptions, []);
+    } finally {
+      bridge.end('requested');
+    }
+  });
+
+  test('1つだけ聴いていたVCを外したり接続が切れたりしたら、ほかのVCを聴き始めず、どのVCも聴かない', async () => {
+    const { open, onLost, heard } = setup();
+    const { bridge } = await open(['a', 'b', 'c']);
+    try {
+      bridge.setListening({ only: 'a' });
+      onLost.get('a')?.();
+      assert.equal(bridge.listening, 'none');
+      assert.deepEqual(heard(bridge), []);
+
+      bridge.setListening({ only: 'b' });
+      await bridge.setSources(['c']);
+      assert.equal(bridge.listening, 'none');
+      assert.deepEqual(heard(bridge), []);
     } finally {
       bridge.end('requested');
     }

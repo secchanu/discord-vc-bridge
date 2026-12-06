@@ -51,9 +51,15 @@ export interface OpenRequest {
   sourceChannelIds: readonly string[];
 }
 
-export interface SourceState {
-  channelId: string;
-  enabled: boolean;
+/** Which sources are heard: all of them, none of them, or only the one in the given channel. */
+export type Listening = 'all' | 'none' | { only: string };
+
+export function isHeard(listening: Listening, channelId: string): boolean {
+  return listening === 'all' || (listening !== 'none' && listening.only === channelId);
+}
+
+export function isSameListening(a: Listening, b: Listening): boolean {
+  return typeof a === 'object' && typeof b === 'object' ? a.only === b.only : a === b;
 }
 
 interface Source {
@@ -61,7 +67,6 @@ interface Source {
   readonly bot: Bot;
   readonly connection: VoiceConnection;
   readonly receiver: SourceReceiver;
-  enabled: boolean;
 }
 
 /**
@@ -80,6 +85,8 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
   private readonly sources = new Map<string, Source>();
   private output: VoiceConnection | undefined;
   private emptyTimer: NodeJS.Timeout | undefined;
+  /** Starts muted, since every source at once is a jumble when many people talk. */
+  private listeningTo: Listening = 'none';
   private updating = false;
   private ended = false;
 
@@ -148,8 +155,12 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
     return this.updating;
   }
 
-  get sourceStates(): SourceState[] {
-    return [...this.sources.values()].map(({ channelId, enabled }) => ({ channelId, enabled }));
+  get sourceChannelIds(): string[] {
+    return [...this.sources.keys()];
+  }
+
+  get listening(): Listening {
+    return this.listeningTo;
   }
 
   /**
@@ -177,6 +188,7 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
         });
       }
       const failed = await this.connectSources(channelIds.filter((id) => !this.sources.has(id)));
+      this.forgetMissingOnly();
       if (this.sources.size === 0) this.end('sources-lost');
       return failed;
     } finally {
@@ -185,23 +197,20 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
   }
 
   /**
-   * Turns a source on or off. Its audio stops at once, and the sub bot deafens itself
-   * so that Discord stops sending it audio and the people in that channel can see it is
-   * not listening.
+   * Chooses which sources are heard, and sources joined later follow the choice too. The
+   * audio of the others stops at once, and their sub bots deafen themselves so that Discord
+   * stops sending them audio and the people in those channels can see that nobody is listening.
    */
-  toggleSource(channelId: string): void {
-    const source = this.sources.get(channelId);
-    if (!source || this.ended) return;
-    source.enabled = !source.enabled;
-    source.receiver.setEnabled(source.enabled);
-    const sent = source.connection.rejoin({
-      channelId,
-      selfMute: true,
-      selfDeaf: !source.enabled,
-    });
-    const context = { bot: source.bot.label, guildId: this.guildId, channelId };
-    if (!sent) logger.warn('Could not update self-deafen', { ...context, enabled: source.enabled });
-    logger.info('Source toggled', { ...context, enabled: source.enabled });
+  setListening(listening: Listening): void {
+    if (this.ended || isSameListening(listening, this.listeningTo)) return;
+    if (typeof listening === 'object' && !this.sources.has(listening.only)) return;
+    const before = this.listeningTo;
+    this.listeningTo = listening;
+    for (const source of this.sources.values()) {
+      const heard = isHeard(listening, source.channelId);
+      if (heard !== isHeard(before, source.channelId)) this.setHeard(source, heard);
+    }
+    logger.info('Listening changed', { guildId: this.guildId, listening });
   }
 
   /** Reacts to voice state changes in this bridge's guild, as seen by the main bot. */
@@ -267,12 +276,13 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
     }
 
     let source: Source | undefined;
+    const heard = isHeard(this.listeningTo, channelId);
     try {
       const connection = await join(bot, {
         guildId: this.guildId,
         channelId,
         selfMute: true,
-        selfDeaf: false,
+        selfDeaf: !heard,
         timeout: voiceConnectionTimeout,
         onLost: () => {
           if (source) this.loseSource(source);
@@ -290,10 +300,14 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
           this.mixer.wake();
         },
         logContext: { guildId: this.guildId, channelId },
+        enabled: heard,
       });
-      source = { channelId, bot, connection, receiver, enabled: true };
+      source = { channelId, bot, connection, receiver };
       this.sources.set(channelId, source);
       this.mixer.add(receiver);
+      // The choice may have changed while joining.
+      const heardNow = isHeard(this.listeningTo, channelId);
+      if (heardNow !== heard) this.setHeard(source, heardNow);
       logger.info('Source connected', { bot: bot.label, guildId: this.guildId, channelId });
       return true;
     } catch (error) {
@@ -317,8 +331,37 @@ export class Bridge extends EventEmitter<{ lose: []; end: [reason: EndReason] }>
     });
     this.removeSource(source);
     // While the sources are being replaced, setSources decides once the new ones are joined.
+    if (!this.updating) this.forgetMissingOnly();
     if (this.sources.size === 0 && !this.updating) this.end('sources-lost');
     else this.emit('lose');
+  }
+
+  /**
+   * Once the one source heard is gone, none is heard rather than sources nobody chose. The
+   * others are deafened already, so they need no change.
+   */
+  private forgetMissingOnly(): void {
+    const listening = this.listeningTo;
+    if (typeof listening === 'object' && !this.sources.has(listening.only)) {
+      this.listeningTo = 'none';
+    }
+  }
+
+  private setHeard(source: Source, heard: boolean): void {
+    source.receiver.setEnabled(heard);
+    const sent = source.connection.rejoin({
+      channelId: source.channelId,
+      selfMute: true,
+      selfDeaf: !heard,
+    });
+    if (!sent) {
+      logger.warn('Could not update self-deafen', {
+        bot: source.bot.label,
+        guildId: this.guildId,
+        channelId: source.channelId,
+        heard,
+      });
+    }
   }
 
   private removeSource(source: Source): void {
