@@ -481,7 +481,7 @@ describe('Panel', () => {
     };
     try {
       await press(message, `${LISTEN}only:b`, 'listener');
-      assert.deepEqual(enabledChoices(latest()), ['all', 'only:a']);
+      assert.deepEqual(enabledChoices(latest()), ['none', 'only:a']);
 
       await press(message, `${LISTEN}all`, 'listener');
       assert.deepEqual(enabledChoices(latest()), ['none', 'only:a', 'only:b']);
@@ -596,7 +596,7 @@ describe('Panel', () => {
     }
   });
 
-  test('パネルの上には、すべて再生しているときはすべてミュートにするボタンを、ほかのときはすべて再生するボタンを置く', async () => {
+  test('パネルの上には、すべてミュートしているときはすべて再生するボタンを、ほかのときはすべてミュートにするボタンを置く', async () => {
     const { messages, runCommand, press, open } = panelSetup();
     await runCommand();
     const [message] = messages;
@@ -609,6 +609,9 @@ describe('Panel', () => {
     };
     try {
       await press(message, `${LISTEN}all`, 'listener');
+      assert.equal(statusChoice(), 'none');
+
+      await press(message, `${LISTEN}only:b`, 'listener');
       assert.equal(statusChoice(), 'none');
 
       await press(message, `${LISTEN}none`, 'listener');

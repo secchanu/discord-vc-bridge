@@ -398,9 +398,9 @@ export class Panel {
         )
       )
       .setButtonAccessory(
-        listening === 'all'
-          ? choose('none', 'すべてミュート', ButtonStyle.Secondary)
-          : choose('all', 'すべて再生', ButtonStyle.Primary)
+        listening === 'none'
+          ? choose('all', 'すべて再生', ButtonStyle.Primary)
+          : choose('none', 'すべてミュート', ButtonStyle.Secondary)
       );
     const sourceRows = sources.map((channelId) => {
       const heard = isHeard(listening, channelId);
