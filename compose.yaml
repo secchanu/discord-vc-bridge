@@ -1,0 +1,11 @@
+services:
+  vc-bridge:
+    build: .
+    image: discord-vc-bridge
+    container_name: discord-vc-bridge
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    env_file:
+      - .env

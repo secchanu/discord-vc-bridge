@@ -65,8 +65,8 @@
 
 ### 必要なもの
 
-- Node.js 22.12 以上
 - Discord Bot: メイン1体と、同時に聴きたいVCの数だけのサブBot（最大10体）
+- 動かす環境: Docker、または Node.js 22.12 以上
 
 ### 1. Botを用意する
 
@@ -83,15 +83,12 @@
 
 特権インテントは不要です。メインBotには、パネルを出すチャンネルを見る権限も必要です。
 
-### 2. インストール
+### 2. 取得と設定
 
 ```bash
 git clone https://github.com/secchanu/discord-vc-bridge.git
 cd discord-vc-bridge
-npm install
 ```
-
-### 3. 設定
 
 `.env.example` を `.env` にコピーして、値を入れます。
 
@@ -102,18 +99,29 @@ npm install
 | `LOG_LEVEL`                |      | `error` / `warn` / `info`（既定） / `debug`                                                         |
 | `VOICE_CONNECTION_TIMEOUT` |      | BotがVCに参加するのを待つ時間（ミリ秒、既定 30000）                                                 |
 
-`/vc-bridge` は、起動するたびに、Botが参加しているすべてのサーバーに登録されます。
+### 3. 起動と停止
 
-### 4. 起動と停止
+Dockerで動かすとき:
 
 ```bash
-npm run build
-npm start
+docker compose up -d --build   # ビルドして起動
+docker compose logs -f         # ログを見る
+docker compose down            # 停止
 ```
 
-`Ctrl+C` で停止します。停止するとすべての中継が終わり、パネルは終了の理由を出して、中継を始める前の表示に戻ります。もう一度起動すれば、そのパネルをそのまま使えます。
+Botが異常終了したときと、Dockerが起動し直したときは、Botも起動し直します。
 
-起動時に、サブBotが1体もいないサーバーがあればログに警告が出ます。そのサーバーでは中継できません。
+Node.jsで動かすとき:
+
+```bash
+npm install     # 依存を入れる
+npm run build   # ビルド
+npm start       # 起動。Ctrl+C で停止
+```
+
+Botは起動時に `/vc-bridge` をグローバルコマンドとして登録します。メインBotがいるすべてのサーバーで使えます。起動時に、サブBotが1体もいないサーバーがあればログに警告が出ます。そのサーバーでは中継できません。
+
+停止するとすべての中継が終わり、パネルは終了の理由を出して、中継を始める前の表示に戻ります。もう一度起動すれば、そのパネルをそのまま使えます。
 
 ---
 

@@ -1,0 +1,7 @@
+# Only what the build needs, so that .env stays out of the image
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!src
